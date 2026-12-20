@@ -20,7 +20,10 @@ from research_lab import run_research
 from hypothesis_engine import propose_hypotheses
 from experiment_lab import evaluate_baselines
 from algorithm_pipeline import run_algorithm_experiments
-from gemini_ai import research_with_gemini
+from gemini_ai import (
+    propose_algorithms_with_gemini,
+    research_with_gemini,
+)
 from knowledge_base import save_knowledge
 from report_api import make_report_handler
 from research_store import ResearchStore
@@ -91,11 +94,17 @@ def run_once():
     evaluation = evaluate_baselines(records)
 
     logging.info("Stage 3-5/10: generating, combining, and testing algorithms")
+    gemini_proposals = propose_algorithms_with_gemini(
+        research,
+        hypotheses,
+        evaluation,
+    )
     algorithm_experiments = run_algorithm_experiments(
         records,
         research_store,
         max_experiments=MAX_EXPERIMENTS_PER_CYCLE,
         min_train=ALGORITHM_MIN_TRAIN,
+        gemini_proposals=gemini_proposals,
     )
     logging.info(
         "Stage 6-8/10: critical review, verification, and improvement proposals"

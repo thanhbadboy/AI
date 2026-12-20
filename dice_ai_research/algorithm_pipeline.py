@@ -14,11 +14,40 @@ from algorithm_lab import (
 )
 
 
-def run_algorithm_experiments(records, research_store, max_experiments=20, min_train=30):
+def run_algorithm_experiments(
+    records,
+    research_store,
+    max_experiments=20,
+    min_train=30,
+    gemini_proposals=(),
+):
     research_store.reconcile_predictions(records)
     fingerprint = dataset_fingerprint(records)
     parents = research_store.list_algorithms(limit=100, status="PROMISING")
     candidates = generate_candidates(parents, max_experiments)
+    eliminated_ids = {
+        algorithm["id"]
+        for algorithm in research_store.list_algorithms(limit=1000)
+        if algorithm["status"] == "ELIMINATED"
+    }
+
+    for proposal_index, proposal in enumerate(gemini_proposals or []):
+        if not isinstance(proposal, dict):
+            continue
+        if len(candidates) >= max_candidates:
+            break
+        name = str(proposal.get("name", f"gemini_novel_{proposal_index + 1}")).strip()
+        definition = proposal.get("definition")
+        hypothesis = str(proposal.get("hypothesis", "")).strip()
+        if not name or not isinstance(definition, dict):
+            continue
+        candidates.append({
+            "name": name,
+            "definition": definition,
+            "parents": [],
+            "hypothesis": hypothesis,
+            "discovery_type": "AI_PROPOSED_NOVEL",
+        })
     evaluated = []
 
     for candidate in candidates:
@@ -53,6 +82,8 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
             parents=candidate["parents"],
             generation=generation,
         )
+        if algorithm_id in eliminated_ids:
+            continue
         queue_item = research_store.enqueue_experiment(
             candidate["definition"],
             priority=max(0.0, 1.0 / max(1, len(candidate["parents"]) + 1)),
@@ -131,37 +162,6 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
             "reason": "No candidate had enough data for evaluation.",
         }
     )
-    predicted_round = records[-1].get("round_no") if records else None
-    predicted_session = records[-1].get("session") if records else None
-    if predicted_round is not None:
-        try:
-            next_round = int(predicted_round) + 1
-        except (TypeError, ValueError):
-            next_round = str(predicted_round)
-    else:
-        next_round = None
-
-    prediction_entries = []
-    for candidate in evaluated:
-        if candidate.get("id") is None or candidate["metrics"].get("status") != "ok":
-            continue
-        probabilities = predict_total(records, candidate["definition"])
-        prediction_id = research_store.save_prediction(
-            candidate["id"],
-            probabilities,
-            session=predicted_session,
-            round_no=next_round,
-        )
-        prediction_entries.append({
-            "prediction_id": prediction_id,
-            "algorithm_id": candidate["id"],
-            "algorithm_name": candidate["name"],
-            "session": predicted_session,
-            "round_no": str(next_round) if next_round is not None else None,
-            "probabilities": probabilities,
-            "locked": True,
-        })
-
     online_verification = []
     online_min_samples = 20
     baseline_candidates = {
@@ -170,8 +170,9 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
         if candidate["definition"]["family"] in {"theoretical", "uniform"}
         and candidate.get("id") is not None
     }
+    newly_eliminated_ids = set()
     for candidate in evaluated:
-        if candidate.get("id") is None:
+        if candidate.get("id") is None or candidate["id"] in eliminated_ids:
             continue
         online_metrics = research_store.get_online_metrics(candidate["id"])
         candidate["online_metrics"] = online_metrics
@@ -194,6 +195,8 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
                 online_status = "ONLINE_PROMISING"
             else:
                 online_status = "ELIMINATED"
+                newly_eliminated_ids.add(candidate["id"])
+                eliminated_ids.add(candidate["id"])
                 research_store.update_algorithm_status(candidate["id"], "ELIMINATED")
             online_verification.append({
                 "algorithm_id": candidate["id"],
@@ -202,6 +205,41 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
                 "samples": online_metrics["samples"],
                 "online_metrics": online_metrics,
             })
+
+    predicted_round = records[-1].get("round_no") if records else None
+    predicted_session = records[-1].get("session") if records else None
+    if predicted_round is not None:
+        try:
+            next_round = int(predicted_round) + 1
+        except (TypeError, ValueError):
+            next_round = str(predicted_round)
+    else:
+        next_round = None
+
+    prediction_entries = []
+    for candidate in evaluated:
+        if (
+            candidate.get("id") is None
+            or candidate["id"] in eliminated_ids
+            or candidate["metrics"].get("status") != "ok"
+        ):
+            continue
+        probabilities = predict_total(records, candidate["definition"])
+        prediction_id = research_store.save_prediction(
+            candidate["id"],
+            probabilities,
+            session=predicted_session,
+            round_no=next_round,
+        )
+        prediction_entries.append({
+            "prediction_id": prediction_id,
+            "algorithm_id": candidate["id"],
+            "algorithm_name": candidate["name"],
+            "session": predicted_session,
+            "round_no": str(next_round) if next_round is not None else None,
+            "probabilities": probabilities,
+            "locked": True,
+        })
 
     independent = {}
     failure_analysis = {}

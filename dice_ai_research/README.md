@@ -16,7 +16,8 @@ Python service thực hiện vòng nghiên cứu định kỳ: thu thập và ph
 `/report` trả HTTP 503 với `{"error":"report_not_ready"}` cho đến khi chu kỳ nghiên cứu đầu tiên hoàn tất. Endpoint hiện không yêu cầu xác thực.
 
 Thuật toán hiện được biểu diễn bằng cấu hình JSON an toàn (theoretical, uniform, empirical, recency, transition, power transform và ensemble), không thực thi mã Python do AI tự sinh. Hệ thống biến đổi tham số và kết hợp các ứng viên `PROMISING`; ứng viên chỉ được đánh dấu `PROMISING` khi cải thiện cả log-loss và Brier score so với cả baseline lý thuyết lẫn uniform. Đây chưa phải kiểm định độc lập hay hiệu chỉnh kiểm định nhiều lần, nên không tự kết luận có quy luật dự đoán.
-Hệ thống cũng hỗ trợ kiểm tra cú pháp/giá trị xác suất trước thử nghiệm, các họ khám phá mới `window_empirical` và `decay_transition`, holdout theo thời gian, phân tích sai dự đoán, phát hiện dịch phân phối, hàng đợi thí nghiệm và prediction ledger. Ledger lưu dự đoán của kỳ tiếp theo trước kết quả và tự đối chiếu khi bản ghi thật xuất hiện. Các nhãn `PROMISING`, `NOVEL` hay `INDEPENDENTLY_VERIFIED` vẫn không thay thế quy trình kiểm chứng ngoài mẫu.
+Hệ thống cũng hỗ trợ kiểm tra cú pháp/giá trị xác suất trước thử nghiệm, các họ khám phá mới `window_empirical`, `decay_transition` và `window_transition`, holdout theo thời gian, phân tích sai dự đoán, phát hiện dịch phân phối, hàng đợi thí nghiệm và prediction ledger. Ledger lưu dự đoán của kỳ tiếp theo trước kết quả và tự đối chiếu khi bản ghi thật xuất hiện. Các thuật toán `ELIMINATED` ngừng dự đoán và không được đưa về làm parent.
+Gemini có thể đề xuất giả thuyết và cấu trúc thuật toán declarative trong một tập family an toàn. Mọi đề xuất vẫn phải qua validation xác suất, đăng ký deduplicated và walk-forward evaluation; Gemini không tự công nhận chiến thắng.
 
 ## Chạy local
 
@@ -59,4 +60,4 @@ Lấy URL public của service trên Render và thêm `/report`, ví dụ `https
 
 ## Giới hạn quan trọng
 
-Collector xử lý toàn bộ bản ghi trong **một response** API. Nếu API giới hạn số bản ghi hoặc phân trang, cần bổ sung cách gọi trang tiếp theo theo tài liệu thực tế của API; code không tự đoán tham số phân trang. Kiểm tra thứ tự bản ghi trong API, đặc biệt khi `update_at` thiếu/không parse được. Phân tích thống kê không chứng minh kết quả xúc xắc có thể dự đoán; cần kiểm định ngoài mẫu và hiệu chỉnh kiểm định nhiều lần. Gemini là trợ lý diễn giải, không phải bộ máy tính xác suất.
+Collector xử lý toàn bộ bản ghi trong **một response** API. Nếu API giới hạn số bản ghi hoặc phân trang, cần bổ sung cách gọi trang tiếp theo theo tài liệu thực tế của API; code không tự đoán tham số phân trang. Kiểm tra thứ tự bản ghi trong API, đặc biệt khi `update_at` thiếu/không parse được. Phân tích thống kê không chứng minh kết quả xúc xắc có thể dự đoán; cần kiểm định ngoài mẫu và hiệu chỉnh kiểm định nhiều lần. Gemini có thể đề xuất giả thuyết và cấu trúc declarative an toàn, nhưng không thay thế bộ kiểm định.
