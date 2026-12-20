@@ -1,0 +1,13 @@
+services:
+  - type: worker
+    name: dice-ai-research-worker
+    runtime: python
+    buildCommand: pip install -r dice_ai_research/requirements.txt
+    startCommand: python dice_ai_research/worker.py
+    envVars:
+      - key: KNOWLEDGE_FILE
+        value: data/knowledge.json
+      - key: REPORT_FILE
+        value: data/latest_report.json
+      - key: GEMINI_API_KEY
+        sync: false

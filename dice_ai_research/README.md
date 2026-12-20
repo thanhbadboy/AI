@@ -24,12 +24,17 @@ python worker.py
 
 ## Deploy Render
 
-Tạo Background Worker từ GitHub repository:
+Repository có sẵn `render.yaml` để tạo đúng loại **Background Worker**. Tạo Blueprint trên Render từ repository này; nhập `GEMINI_API_KEY` khi được yêu cầu. Nếu tạo service thủ công, để `Root Directory` trống và dùng:
 
-- Build Command: `pip install -r requirements.txt`
-- Start Command: `python worker.py`
+- Build Command: `pip install -r dice_ai_research/requirements.txt`
+- Start Command: `python dice_ai_research/worker.py`
 
-Thêm Environment Variables như trên. Nếu đã gắn Persistent Disk, mount tại `/var/data`, sau đó đặt `KNOWLEDGE_FILE=/var/data/knowledge.json` và `REPORT_FILE=/var/data/latest_report.json`. Nếu không gắn disk, không đặt hai biến này thành `/var/data/...`; để mặc định hoặc đặt lần lượt thành `data/knowledge.json` và `data/latest_report.json`. File trên ổ đĩa tạm của worker có thể mất khi deploy/restart.
+Blueprint đặt `KNOWLEDGE_FILE` và `REPORT_FILE` vào thư mục `data/` có thể ghi. File ở đây có thể mất khi deploy/restart. Để lưu bền vững, gắn Persistent Disk tại `/var/data` và đổi hai biến này thành `/var/data/knowledge.json` và `/var/data/latest_report.json`.
+
+Khắc phục lỗi deploy thường gặp:
+
+- `PermissionError: ... '/var/data'`: đường dẫn `/var/data` chưa được mount bằng Persistent Disk hoặc mount path không khớp. Gắn disk đúng mount path, hoặc bỏ hai biến môi trường trên để dùng thư mục `data/` mặc định.
+- `No open ports detected`: service được tạo nhầm thành **Web Service**. Đổi sang **Background Worker**; worker này không mở cổng HTTP.
 
 ## Giới hạn quan trọng
 
