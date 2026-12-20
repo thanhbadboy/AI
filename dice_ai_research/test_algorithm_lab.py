@@ -144,6 +144,12 @@ class AlgorithmLabTests(unittest.TestCase):
                 for candidate in candidates
             )
         )
+        self.assertTrue(
+            any(
+                candidate["definition"].get("family") == "window_transition"
+                for candidate in candidates
+            )
+        )
         self.assertFalse(
             validate_algorithm_definition(
                 {"family": "window_empirical", "window": 0}

@@ -162,6 +162,47 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
             "locked": True,
         })
 
+    online_verification = []
+    online_min_samples = 20
+    baseline_candidates = {
+        candidate["id"]: candidate
+        for candidate in evaluated
+        if candidate["definition"]["family"] in {"theoretical", "uniform"}
+        and candidate.get("id") is not None
+    }
+    for candidate in evaluated:
+        if candidate.get("id") is None:
+            continue
+        online_metrics = research_store.get_online_metrics(candidate["id"])
+        candidate["online_metrics"] = online_metrics
+        if online_metrics["status"] != "OK" or online_metrics["samples"] < online_min_samples:
+            continue
+        baselines_ok = True
+        improves_all = True
+        for baseline in baseline_candidates.values():
+            baseline_metrics = research_store.get_online_metrics(baseline["id"])
+            if baseline_metrics["status"] != "OK" or baseline_metrics["samples"] < online_min_samples:
+                baselines_ok = False
+                break
+            improved = (
+                online_metrics["log_loss"] < baseline_metrics["log_loss"]
+                and online_metrics["brier_score"] < baseline_metrics["brier_score"]
+            )
+            improves_all = improves_all and improved
+        if baselines_ok:
+            if improves_all:
+                online_status = "ONLINE_PROMISING"
+            else:
+                online_status = "ELIMINATED"
+                research_store.update_algorithm_status(candidate["id"], "ELIMINATED")
+            online_verification.append({
+                "algorithm_id": candidate["id"],
+                "algorithm_name": candidate["name"],
+                "status": online_status,
+                "samples": online_metrics["samples"],
+                "online_metrics": online_metrics,
+            })
+
     independent = {}
     failure_analysis = {}
     confidence = {}
@@ -197,6 +238,7 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
         "evaluated": len(evaluated),
         "results": evaluated,
         "online_predictions": prediction_entries,
+        "online_verification": online_verification,
         "independent_verification_lab": independent,
         "failure_analysis": failure_analysis,
         "data_drift": drift,

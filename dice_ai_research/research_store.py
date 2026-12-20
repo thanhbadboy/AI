@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import uuid
@@ -353,6 +354,53 @@ class ResearchStore:
             }
             for row in rows
         ]
+
+    def get_online_metrics(self, algorithm_id):
+        predictions = self.list_predictions(limit=1000)
+        scored = [
+            prediction
+            for prediction in predictions
+            if prediction["algorithm_id"] == algorithm_id
+            and prediction["outcome_total"] is not None
+        ]
+        if not scored:
+            return {
+                "status": "INSUFFICIENT_ONLINE_DATA",
+                "samples": 0,
+                "log_loss": None,
+                "brier_score": None,
+                "accuracy": None,
+            }
+        log_losses = []
+        brier_scores = []
+        correct = 0
+        for prediction in scored:
+            probabilities = prediction["probabilities"]
+            actual = int(prediction["outcome_total"])
+            position = actual - 3
+            actual_probability = (
+                probabilities[position]
+                if 0 <= position < len(probabilities)
+                else 1e-15
+            )
+            log_losses.append(-math.log(max(actual_probability, 1e-15)))
+            brier_scores.append(
+                sum(
+                    (probability - (1.0 if 3 + index == actual else 0.0)) ** 2
+                    for index, probability in enumerate(probabilities)
+                )
+                / len(probabilities)
+            )
+            predicted_top = int(max(range(len(probabilities)), key=probabilities.__getitem__)) + 3
+            correct += int(predicted_top == actual)
+        samples = len(scored)
+        return {
+            "status": "OK",
+            "samples": samples,
+            "log_loss": round(sum(log_losses) / samples, 6),
+            "brier_score": round(sum(brier_scores) / samples, 6),
+            "accuracy": round(correct / samples, 6),
+        }
 
     def enqueue_experiment(self, definition, priority=0.0, algorithm_id=None):
         definition_json = self._json(definition)

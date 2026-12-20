@@ -141,6 +141,37 @@ def predict_total(history, definition):
             for index, count in enumerate(counts)
         ]
 
+    if family == "window_transition":
+        alpha = _validate_alpha(definition)
+        window = int(definition.get("window", 30))
+        transition_weight = float(definition.get("transition_weight", 0.7))
+        if window <= 0:
+            raise ValueError("window must be positive")
+        if not math.isfinite(transition_weight) or not 0 <= transition_weight <= 1:
+            raise ValueError("transition_weight must be in [0, 1]")
+        if len(history) < 2:
+            return list(THEORETICAL)
+        local_history = history[-window:]
+        target = local_history[-1]["total"]
+        counts = Counter(
+            current["total"]
+            for previous, current in zip(local_history, local_history[1:])
+            if previous["total"] == target
+        )
+        denominator = sum(counts.values()) + alpha
+        transition = [
+            (counts[total] + alpha * THEORETICAL[index]) / denominator
+            for index, total in enumerate(TOTALS)
+        ]
+        empirical = predict_total(
+            history,
+            {"family": "window_empirical", "alpha": alpha, "window": window},
+        )
+        return _normalize([
+            transition_weight * transition[index] + (1 - transition_weight) * empirical[index]
+            for index in range(len(TOTALS))
+        ])
+
     raise ValueError(f"Unsupported algorithm family: {family!r}")
 
 
@@ -272,6 +303,30 @@ def _mutations(algorithm):
                     [algorithm_id],
                 )
             )
+    if family == "window_transition":
+        window = int(definition.get("window", 30))
+        transition_weight = float(definition.get("transition_weight", 0.7))
+        candidates.append(
+            _candidate(
+                f"{algorithm['name']}_window_{max(10, window - 10)}",
+                {**definition, "window": max(10, window - 10)},
+                [algorithm_id],
+            )
+        )
+        for delta in (-0.15, 0.15):
+            candidates.append(
+                _candidate(
+                    f"{algorithm['name']}_transition_weight_{round(min(0.95, max(0.05, transition_weight + delta)), 6)}",
+                    {
+                        **definition,
+                        "transition_weight": round(
+                            min(0.95, max(0.05, transition_weight + delta)),
+                            6,
+                        ),
+                    },
+                    [algorithm_id],
+                )
+            )
     return candidates
 
 
@@ -317,6 +372,17 @@ def generate_candidates(promising_algorithms=(), max_candidates=20):
             "novel_decay_transition_0.9",
             {"family": "decay_transition", "alpha": 1.0, "decay": 0.9},
             hypothesis="Recent transitions from the latest total may contain a stronger regime signal.",
+            discovery_type="NOVEL",
+        ),
+        _candidate(
+            "novel_window_transition_30",
+            {
+                "family": "window_transition",
+                "alpha": 1.0,
+                "window": 30,
+                "transition_weight": 0.7,
+            },
+            hypothesis="A short-window transition signal combined with local empirical frequency may adapt to changing regimes.",
             discovery_type="NOVEL",
         ),
         _candidate(

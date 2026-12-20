@@ -86,6 +86,29 @@ class ResearchStoreTests(unittest.TestCase):
         self.assertEqual(claimed["definition"], definition)
         self.assertEqual(self.store.list_experiment_queue()[0]["status"], "COMPLETED")
 
+    def test_online_metrics_are_computed_after_real_outcomes(self):
+        algorithm_id = self.store.register_algorithm(
+            "empirical",
+            {"family": "empirical", "alpha": 1.0},
+        )
+        probabilities = [1 / 16] * 16
+        for round_no in range(100, 125):
+            self.store.save_prediction(
+                algorithm_id,
+                probabilities,
+                round_no=round_no,
+            )
+        reconciled = self.store.reconcile_predictions([
+            {"round_no": round_no, "total": 9}
+            for round_no in range(100, 125)
+        ])
+        metrics = self.store.get_online_metrics(algorithm_id)
+
+        self.assertEqual(reconciled, 25)
+        self.assertEqual(metrics["status"], "OK")
+        self.assertEqual(metrics["samples"], 25)
+        self.assertGreater(metrics["log_loss"], 0)
+
     def test_unwritable_database_uses_explicit_fallback(self):
         fallback_path = str(Path(self.temp_dir.name) / "fallback" / "research.db")
         store = ResearchStore("/proc/research-scientist/research.db", fallback_path)
