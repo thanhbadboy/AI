@@ -1,5 +1,7 @@
 import os
+import logging
 from google import genai
+from google.genai.errors import APIError
 from config import GEMINI_API_KEY, GEMINI_MODEL
 
 
@@ -19,5 +21,16 @@ GIẢ THUYẾT:
 {evaluation}
 
 Hãy trả lời tiếng Việt, gồm: (1) phát hiện mô tả, (2) giả thuyết cần kiểm định, (3) phương pháp kiểm định phù hợp, (4) nguy cơ overfitting/kiểm định nhiều lần, (5) kết luận thận trọng. Không khẳng định có quy luật dự đoán được nếu chưa có kiểm định ngoài mẫu. Không tự tạo số liệu."""
-    response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-    return response.text or "Gemini không trả về nội dung."
+    try:
+        response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+        return response.text or "Gemini không trả về nội dung."
+    except APIError as exc:
+        logging.error("Gemini API rejected the request: %s", exc)
+        status_code = getattr(exc, "code", None)
+        if status_code == 403:
+            return (
+                "Gemini không khả dụng: project chưa được bật paid tier/billing "
+                "hoặc API key không có quyền truy cập. "
+                "Vui lòng kiểm tra API key, project và billing tại Google AI Studio."
+            )
+        return f"Gemini không khả dụng (HTTP {status_code or 'unknown'}): {exc}"
