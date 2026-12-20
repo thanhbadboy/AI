@@ -2,10 +2,15 @@ import unittest
 
 from algorithm_lab import (
     THEORETICAL,
+    analyze_prediction_failures,
+    benjamini_hochberg,
     dataset_fingerprint,
+    detect_distribution_drift,
     evaluate_algorithm,
     generate_candidates,
+    independent_verification,
     predict_total,
+    validate_algorithm_definition,
     verify_against_baselines,
     verify_against_theoretical,
 )
@@ -128,6 +133,43 @@ class AlgorithmLabTests(unittest.TestCase):
 
         self.assertEqual(comparison["status"], "NOT_IMPROVED")
         self.assertFalse(comparison["verified"])
+
+    def test_novel_definitions_are_validated_and_discoverable(self):
+        definition = {"family": "window_empirical", "alpha": 1.0, "window": 30}
+        self.assertTrue(validate_algorithm_definition(definition)["valid"])
+        candidates = generate_candidates(max_candidates=20)
+        self.assertTrue(
+            any(
+                candidate["definition"].get("family") == "window_empirical"
+                for candidate in candidates
+            )
+        )
+        self.assertFalse(
+            validate_algorithm_definition(
+                {"family": "window_empirical", "window": 0}
+            )["valid"]
+        )
+
+    def test_failure_drift_independent_and_multiple_testing_helpers(self):
+        records = [{"round_no": index, "total": 8 if index < 40 else 11} for index in range(80)]
+        analysis = analyze_prediction_failures(
+            records,
+            {"family": "theoretical"},
+            min_train=30,
+        )
+        drift = detect_distribution_drift(records)
+        independent = independent_verification(
+            records,
+            {"family": "theoretical"},
+            {},
+            min_train=30,
+        )
+        corrected = benjamini_hochberg([0.01, 0.04, 0.2])
+
+        self.assertEqual(analysis["status"], "ok")
+        self.assertIn(drift["status"], {"CHANGE_DETECTED", "NO_SIGNIFICANT_CHANGE"})
+        self.assertIn("holdout_used", independent)
+        self.assertEqual(len(corrected["adjusted"]), 3)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,8 @@ def make_report_handler(report_path, research_store=None):
                         "status": "online",
                         "endpoints": ["/report", "/health", "/api/algorithms",
                                       "/api/experiments", "/api/knowledge",
-                                      "/api/scientist/status"],
+                                      "/api/scientist/status", "/api/predictions",
+                                      "/api/experiment-queue"],
                     },
                     include_body,
                 )
@@ -41,6 +42,8 @@ def make_report_handler(report_path, research_store=None):
                 "/api/experiments",
                 "/api/knowledge",
                 "/api/scientist/status",
+                "/api/predictions",
+                "/api/experiment-queue",
             }:
                 self._serve_research_data(route, request.query, include_body)
                 return
@@ -108,6 +111,14 @@ def make_report_handler(report_path, research_store=None):
                     payload = research_store.list_algorithms(limit=limit, status=status)
                 elif route == "/api/experiments":
                     payload = research_store.list_experiments(limit=limit)
+                elif route == "/api/predictions":
+                    pending_only = parameters.get("pending", ["false"])[0].lower() == "true"
+                    payload = research_store.list_predictions(
+                        limit=limit,
+                        pending_only=pending_only,
+                    )
+                elif route == "/api/experiment-queue":
+                    payload = research_store.list_experiment_queue(limit=limit)
                 else:
                     payload = research_store.list_recent_events(limit=limit)
             except (OSError, sqlite3.Error):

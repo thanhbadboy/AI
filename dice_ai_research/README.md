@@ -10,10 +10,13 @@ Python service thực hiện vòng nghiên cứu định kỳ: thu thập và ph
 - `GET /api/experiments`: kết quả walk-forward gần đây.
 - `GET /api/knowledge`: sự kiện nghiên cứu đã lưu.
 - `GET /api/scientist/status`: trạng thái và chủ đề nghiên cứu kế tiếp.
+- `GET /api/predictions`: sổ dự đoán khóa trước kết quả; thêm `?pending=true` để lấy dự đoán chưa chấm.
+- `GET /api/experiment-queue`: hàng đợi thí nghiệm, trạng thái chạy/dở và kết quả.
 
 `/report` trả HTTP 503 với `{"error":"report_not_ready"}` cho đến khi chu kỳ nghiên cứu đầu tiên hoàn tất. Endpoint hiện không yêu cầu xác thực.
 
 Thuật toán hiện được biểu diễn bằng cấu hình JSON an toàn (theoretical, uniform, empirical, recency, transition, power transform và ensemble), không thực thi mã Python do AI tự sinh. Hệ thống biến đổi tham số và kết hợp các ứng viên `PROMISING`; ứng viên chỉ được đánh dấu `PROMISING` khi cải thiện cả log-loss và Brier score so với cả baseline lý thuyết lẫn uniform. Đây chưa phải kiểm định độc lập hay hiệu chỉnh kiểm định nhiều lần, nên không tự kết luận có quy luật dự đoán.
+Hệ thống cũng hỗ trợ kiểm tra cú pháp/giá trị xác suất trước thử nghiệm, các họ khám phá mới `window_empirical` và `decay_transition`, holdout theo thời gian, phân tích sai dự đoán, phát hiện dịch phân phối, hàng đợi thí nghiệm và prediction ledger. Ledger lưu dự đoán của kỳ tiếp theo trước kết quả và tự đối chiếu khi bản ghi thật xuất hiện. Các nhãn `PROMISING`, `NOVEL` hay `INDEPENDENTLY_VERIFIED` vẫn không thay thế quy trình kiểm chứng ngoài mẫu.
 
 ## Chạy local
 

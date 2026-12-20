@@ -1,18 +1,46 @@
 from algorithm_lab import (
+    analyze_prediction_failures,
+    benjamini_hochberg,
+    confidence_assessment,
     dataset_fingerprint,
+    detect_distribution_drift,
     evaluate_algorithm,
     generate_candidates,
+    independent_verification,
+    predict_total,
+    skeptical_review,
+    validate_algorithm_definition,
     verify_against_baselines,
 )
 
 
 def run_algorithm_experiments(records, research_store, max_experiments=20, min_train=30):
+    research_store.reconcile_predictions(records)
     fingerprint = dataset_fingerprint(records)
     parents = research_store.list_algorithms(limit=100, status="PROMISING")
     candidates = generate_candidates(parents, max_experiments)
     evaluated = []
 
     for candidate in candidates:
+        validity = validate_algorithm_definition(candidate["definition"])
+        if not validity["valid"]:
+            evaluated.append({
+                **candidate,
+                "id": None,
+                "generation": 0,
+                "metrics": {
+                    "status": "invalid_definition",
+                    "reason": validity["reason"],
+                },
+                "reused": False,
+                "comparison": {
+                    "status": "INVALID",
+                    "verified": False,
+                    "reason": validity["reason"],
+                },
+                "discovery_type": "INVALID",
+            })
+            continue
         parent_generations = [
             parent["generation"]
             for parent in parents
@@ -24,6 +52,11 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
             candidate["definition"],
             parents=candidate["parents"],
             generation=generation,
+        )
+        queue_item = research_store.enqueue_experiment(
+            candidate["definition"],
+            priority=max(0.0, 1.0 / max(1, len(candidate["parents"]) + 1)),
+            algorithm_id=algorithm_id,
         )
         previous_experiment = research_store.get_experiment(algorithm_id, fingerprint)
         if previous_experiment:
@@ -41,6 +74,12 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
                 "generation": generation,
                 "metrics": metrics,
                 "reused": previous_experiment is not None,
+                "discovery_type": (
+                    candidate.get("discovery_type")
+                    or ("VARIANT" if candidate["parents"] else "NOVEL")
+                ),
+                "hypothesis": candidate.get("hypothesis"),
+                "queue": queue_item,
             }
         )
 
@@ -53,6 +92,8 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
         raise RuntimeError("Theoretical and uniform baselines must both be generated")
 
     for candidate in evaluated:
+        if candidate.get("id") is None:
+            continue
         if candidate["definition"]["family"] in {"theoretical", "uniform"}:
             comparison = {
                 "status": "BASELINE",
@@ -90,17 +131,87 @@ def run_algorithm_experiments(records, research_store, max_experiments=20, min_t
             "reason": "No candidate had enough data for evaluation.",
         }
     )
+    predicted_round = records[-1].get("round_no") if records else None
+    predicted_session = records[-1].get("session") if records else None
+    if predicted_round is not None:
+        try:
+            next_round = int(predicted_round) + 1
+        except (TypeError, ValueError):
+            next_round = str(predicted_round)
+    else:
+        next_round = None
+
+    prediction_entries = []
+    for candidate in evaluated:
+        if candidate.get("id") is None or candidate["metrics"].get("status") != "ok":
+            continue
+        probabilities = predict_total(records, candidate["definition"])
+        prediction_id = research_store.save_prediction(
+            candidate["id"],
+            probabilities,
+            session=predicted_session,
+            round_no=next_round,
+        )
+        prediction_entries.append({
+            "prediction_id": prediction_id,
+            "algorithm_id": candidate["id"],
+            "algorithm_name": candidate["name"],
+            "session": predicted_session,
+            "round_no": str(next_round) if next_round is not None else None,
+            "probabilities": probabilities,
+            "locked": True,
+        })
+
+    independent = {}
+    failure_analysis = {}
+    confidence = {}
+    skeptical = {}
+    if best:
+        independent = independent_verification(
+            records,
+            best["definition"],
+            baselines,
+            min_train=min_train,
+        )
+        failure_analysis = analyze_prediction_failures(
+            records,
+            best["definition"],
+            min_train=min_train,
+        )
+        confidence = confidence_assessment(best["metrics"], baselines)
+        skeptical = skeptical_review(
+            best["metrics"],
+            baselines,
+            candidate_count=len(evaluated),
+            multiple_testing=benjamini_hochberg(
+                [0.05 if item["comparison"].get("status") == "PROMISING" else 0.5
+                 for item in evaluated
+                 if item["metrics"].get("status") == "ok"]
+            ),
+        )
+    drift = detect_distribution_drift(records)
+    queue_status = research_store.list_experiment_queue(limit=max_experiments)
     return {
         "dataset_fingerprint": fingerprint,
         "candidates_generated": len(candidates),
         "evaluated": len(evaluated),
         "results": evaluated,
+        "online_predictions": prediction_entries,
+        "independent_verification_lab": independent,
+        "failure_analysis": failure_analysis,
+        "data_drift": drift,
+        "confidence_assessment": confidence,
+        "skeptical_review": skeptical,
+        "experiment_queue": queue_status,
         "best_candidate": (
             {
                 "id": best["id"],
                 "name": best["name"],
                 "generation": best["generation"],
                 "metrics": best["metrics"],
+                "discovery_type": best.get("discovery_type", "VARIANT"),
+                "hypothesis": best.get("hypothesis"),
+                "confidence": confidence,
             }
             if best
             else None

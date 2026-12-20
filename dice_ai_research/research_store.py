@@ -57,6 +57,37 @@ class ResearchStore:
                     value_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS prediction_ledger (
+                    id TEXT PRIMARY KEY,
+                    algorithm_id TEXT NOT NULL,
+                    session TEXT,
+                    round_no TEXT,
+                    predicted_probabilities_json TEXT NOT NULL,
+                    predicted_top_total INTEGER,
+                    predicted_at TEXT NOT NULL,
+                    outcome_total INTEGER,
+                    scored_at TEXT,
+                    locked INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY (algorithm_id) REFERENCES algorithms(id),
+                    UNIQUE(algorithm_id, session, round_no)
+                );
+                CREATE INDEX IF NOT EXISTS prediction_pending
+                    ON prediction_ledger(outcome_total, round_no);
+                CREATE TABLE IF NOT EXISTS experiment_queue (
+                    id TEXT PRIMARY KEY,
+                    algorithm_id TEXT,
+                    definition_json TEXT NOT NULL,
+                    priority REAL NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'QUEUED',
+                    result_json TEXT,
+                    fingerprint TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    UNIQUE(fingerprint)
+                );
+                CREATE INDEX IF NOT EXISTS experiment_queue_status
+                    ON experiment_queue(status, priority DESC, created_at);
                 """
             )
             connection.commit()
@@ -216,6 +247,201 @@ class ResearchStore:
                 (key,),
             ).fetchone()
         return json.loads(row["value_json"]) if row else default
+
+    def save_prediction(self, algorithm_id, probabilities, session=None, round_no=None):
+        if not isinstance(probabilities, list) or not probabilities:
+            raise ValueError("probabilities must be a non-empty list")
+        top_total = 3 + max(range(len(probabilities)), key=probabilities.__getitem__)
+        now = self._now()
+        session_key = str(session) if session is not None else None
+        round_key = str(round_no) if round_no is not None else None
+        fingerprint = hashlib.sha256(
+            self._json({
+                "algorithm_id": algorithm_id,
+                "session": session_key,
+                "round_no": round_key,
+            }).encode("utf-8")
+        ).hexdigest()
+        with self.connection() as connection:
+            existing = connection.execute(
+                """
+                SELECT id FROM prediction_ledger
+                WHERE algorithm_id = ? AND session IS ? AND round_no IS ?
+                """,
+                (algorithm_id, session_key, round_key),
+            ).fetchone()
+            if existing:
+                return existing["id"]
+            prediction_id = str(uuid.uuid4())
+            connection.execute(
+                """
+                INSERT INTO prediction_ledger
+                    (id, algorithm_id, session, round_no, predicted_probabilities_json,
+                     predicted_top_total, predicted_at, locked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    prediction_id,
+                    algorithm_id,
+                    session_key,
+                    round_key,
+                    self._json(probabilities),
+                    top_total,
+                    now,
+                ),
+            )
+            return prediction_id
+
+    def reconcile_predictions(self, records):
+        reconciled = 0
+        now = self._now()
+        with self.connection() as connection:
+            for row in records:
+                round_no = row.get("round_no")
+                session = row.get("session")
+                if round_no is None:
+                    continue
+                candidates = connection.execute(
+                    """
+                    SELECT id, predicted_probabilities_json
+                    FROM prediction_ledger
+                    WHERE round_no = ? AND outcome_total IS NULL
+                      AND (session IS NULL OR session = ?)
+                    """,
+                    (str(round_no), str(session) if session is not None else None),
+                ).fetchall()
+                for prediction in candidates:
+                    probabilities = json.loads(prediction["predicted_probabilities_json"])
+                    total = int(row["total"])
+                    position = total - 3
+                    predicted_probability = (
+                        probabilities[position] if 0 <= position < len(probabilities) else None
+                    )
+                    connection.execute(
+                        """
+                        UPDATE prediction_ledger
+                        SET outcome_total = ?, scored_at = ?
+                        WHERE id = ? AND locked = 1
+                        """,
+                        (total, now, prediction["id"]),
+                    )
+                    reconciled += 1
+        return reconciled
+
+    def list_predictions(self, limit=100, pending_only=False):
+        limit = min(1000, max(1, int(limit)))
+        query = "SELECT * FROM prediction_ledger"
+        parameters = []
+        if pending_only:
+            query += " WHERE outcome_total IS NULL"
+        query += " ORDER BY predicted_at DESC LIMIT ?"
+        parameters.append(limit)
+        with self.connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "algorithm_id": row["algorithm_id"],
+                "session": row["session"],
+                "round_no": row["round_no"],
+                "probabilities": json.loads(row["predicted_probabilities_json"]),
+                "predicted_top_total": row["predicted_top_total"],
+                "predicted_at": row["predicted_at"],
+                "outcome_total": row["outcome_total"],
+                "scored_at": row["scored_at"],
+                "locked": bool(row["locked"]),
+            }
+            for row in rows
+        ]
+
+    def enqueue_experiment(self, definition, priority=0.0, algorithm_id=None):
+        definition_json = self._json(definition)
+        fingerprint = hashlib.sha256(definition_json.encode("utf-8")).hexdigest()
+        now = self._now()
+        with self.connection() as connection:
+            existing = connection.execute(
+                "SELECT id, status, result_json FROM experiment_queue WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+            if existing:
+                return {"id": existing["id"], "status": existing["status"], "duplicate": True}
+            experiment_id = str(uuid.uuid4())
+            connection.execute(
+                """
+                INSERT INTO experiment_queue
+                    (id, algorithm_id, definition_json, priority, status, fingerprint, created_at)
+                VALUES (?, ?, ?, ?, 'QUEUED', ?, ?)
+                """,
+                (experiment_id, algorithm_id, definition_json, float(priority), fingerprint, now),
+            )
+            return {"id": experiment_id, "status": "QUEUED", "duplicate": False}
+
+    def claim_experiment(self):
+        now = self._now()
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM experiment_queue
+                WHERE status IN ('QUEUED', 'RUNNING')
+                ORDER BY CASE WHEN status = 'QUEUED' THEN 0 ELSE 1 END,
+                         priority DESC, created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row:
+                return None
+            connection.execute(
+                """
+                UPDATE experiment_queue
+                SET status = 'RUNNING', started_at = COALESCE(started_at, ?)
+                WHERE id = ?
+                """,
+                (now, row["id"]),
+            )
+            return {
+                "id": row["id"],
+                "algorithm_id": row["algorithm_id"],
+                "definition": json.loads(row["definition_json"]),
+                "priority": row["priority"],
+                "status": "RUNNING",
+            }
+
+    def complete_experiment(self, experiment_id, result, status="COMPLETED"):
+        now = self._now()
+        with self.connection() as connection:
+            connection.execute(
+                """
+                UPDATE experiment_queue
+                SET status = ?, result_json = ?, completed_at = ?
+                WHERE id = ?
+                """,
+                (status, self._json(result), now, experiment_id),
+            )
+
+    def list_experiment_queue(self, limit=100):
+        limit = min(1000, max(1, int(limit)))
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM experiment_queue
+                ORDER BY priority DESC, created_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "algorithm_id": row["algorithm_id"],
+                "definition": json.loads(row["definition_json"]),
+                "priority": row["priority"],
+                "status": row["status"],
+                "result": json.loads(row["result_json"]) if row["result_json"] else None,
+                "created_at": row["created_at"],
+                "started_at": row["started_at"],
+                "completed_at": row["completed_at"],
+            }
+            for row in rows
+        ]
 
     def list_algorithms(self, limit=100, status=None):
         limit = min(1000, max(1, int(limit)))
