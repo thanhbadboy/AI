@@ -3,7 +3,7 @@ import os
 API_URL = os.getenv("API_URL", "https://apiii-iwn2.onrender.com/api/rounds")
 API_TOKEN = os.getenv("API_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 INTERVAL_SECONDS = max(60, int(os.getenv("INTERVAL_SECONDS", "300")))
 REQUEST_TIMEOUT = max(5, int(os.getenv("REQUEST_TIMEOUT", "30")))
 KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "data/knowledge.json")
