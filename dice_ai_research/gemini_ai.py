@@ -17,10 +17,10 @@ THỐNG KÊ:
 GIẢ THUYẾT:
 {hypotheses}
 
-ĐÁNH GIÁ BASELINE:
+THỬ NGHIỆM VÀ KIỂM CHỨNG:
 {evaluation}
 
-Hãy trả lời tiếng Việt, gồm: (1) phát hiện mô tả, (2) giả thuyết cần kiểm định, (3) phương pháp kiểm định phù hợp, (4) nguy cơ overfitting/kiểm định nhiều lần, (5) kết luận thận trọng. Không khẳng định có quy luật dự đoán được nếu chưa có kiểm định ngoài mẫu. Không tự tạo số liệu."""
+Hãy trả lời tiếng Việt ngắn gọn: phát hiện chính; ứng viên nào cải thiện log-loss và Brier score so với cả baseline lý thuyết lẫn uniform; rủi ro overfitting/kiểm định nhiều lần; và bước nghiên cứu tiếp theo. Chỉ gọi kết quả là "đáng thử nghiệm thêm", không gọi là quy luật mới nếu chưa có kiểm định độc lập và hiệu chỉnh kiểm định nhiều lần. Không tự tạo số liệu."""
     try:
         response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
         return response.text or "Gemini không trả về nội dung."

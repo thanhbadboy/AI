@@ -1,0 +1,63 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from research_store import ResearchStore
+
+
+class ResearchStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database_path = str(Path(self.temp_dir.name) / "research.db")
+        self.store = ResearchStore(self.database_path)
+        self.store.initialize()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_algorithm_registry_deduplicates_definitions(self):
+        definition = {"family": "empirical", "alpha": 1.0}
+
+        first_id = self.store.register_algorithm("empirical", definition)
+        second_id = self.store.register_algorithm("renamed", definition)
+
+        self.assertEqual(first_id, second_id)
+        self.assertEqual(len(self.store.list_algorithms()), 1)
+
+    def test_experiments_events_and_state_persist(self):
+        algorithm_id = self.store.register_algorithm(
+            "uniform",
+            {"family": "uniform"},
+        )
+        self.store.save_experiment(
+            algorithm_id,
+            "dataset-hash",
+            {"accuracy": 0.25},
+            "BASELINE",
+        )
+        self.store.save_event("RESEARCH", "cycle", {"sample_size": 30})
+        self.store.save_state("cycle_count", 4)
+
+        self.assertEqual(
+            self.store.list_experiments()[0]["metrics"],
+            {"accuracy": 0.25},
+        )
+        self.assertEqual(
+            self.store.list_recent_events()[0]["payload"],
+            {"sample_size": 30},
+        )
+        self.assertEqual(self.store.get_state("cycle_count"), 4)
+
+    def test_unwritable_database_uses_explicit_fallback(self):
+        fallback_path = str(Path(self.temp_dir.name) / "fallback" / "research.db")
+        store = ResearchStore("/proc/research-scientist/research.db", fallback_path)
+
+        with self.assertLogs(level="WARNING"):
+            resolved_path = store.initialize()
+
+        self.assertEqual(resolved_path, fallback_path)
+        self.assertTrue(Path(fallback_path).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

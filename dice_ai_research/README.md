@@ -1,13 +1,19 @@
 # Dice AI Research API
 
-Python service đọc JSON từ API xúc xắc, kiểm tra dữ liệu, tạo thống kê mô tả, giả thuyết và gửi **thống kê tổng hợp** sang Gemini để phản biện nghiên cứu. API trả về báo cáo JSON mới nhất; worker nghiên cứu chạy định kỳ mỗi 300 giây. Không lưu bản ghi vòng thô vào knowledge base.
+Python service thực hiện vòng nghiên cứu định kỳ: thu thập và phân tích dữ liệu, tạo giả thuyết, sinh/đột biến ứng viên thuật toán, kết hợp ensemble, kiểm định walk-forward, so sánh baseline, phản biện bằng Gemini, xác minh bằng metrics và lưu kiến thức vào SQLite. API trả về báo cáo JSON mới nhất. Không lưu bản ghi vòng thô vào knowledge base.
 
 ## API
 
 - `GET /report`: trả toàn bộ báo cáo gần nhất, gồm `research`, `hypotheses`, `evaluation`, `gemini_report` và metadata.
 - `GET /health`: health check cho Render.
+- `GET /api/algorithms`: danh mục thuật toán, hỗ trợ `?status=PROMISING&limit=20`.
+- `GET /api/experiments`: kết quả walk-forward gần đây.
+- `GET /api/knowledge`: sự kiện nghiên cứu đã lưu.
+- `GET /api/scientist/status`: trạng thái và chủ đề nghiên cứu kế tiếp.
 
 `/report` trả HTTP 503 với `{"error":"report_not_ready"}` cho đến khi chu kỳ nghiên cứu đầu tiên hoàn tất. Endpoint hiện không yêu cầu xác thực.
+
+Thuật toán hiện được biểu diễn bằng cấu hình JSON an toàn (theoretical, uniform, empirical, recency, transition, power transform và ensemble), không thực thi mã Python do AI tự sinh. Hệ thống biến đổi tham số và kết hợp các ứng viên `PROMISING`; ứng viên chỉ được đánh dấu `PROMISING` khi cải thiện cả log-loss và Brier score so với cả baseline lý thuyết lẫn uniform. Đây chưa phải kiểm định độc lập hay hiệu chỉnh kiểm định nhiều lần, nên không tự kết luận có quy luật dự đoán.
 
 ## Chạy local
 
@@ -31,6 +37,9 @@ Mở `http://localhost:10000/report` để lấy JSON báo cáo.
 - `PORT` cổng HTTP, mặc định 10000
 - `KNOWLEDGE_FILE` mặc định `data/knowledge.json`
 - `REPORT_FILE` mặc định `data/latest_report.json`
+- `DATABASE_PATH` mặc định `data/research_scientist.db`
+- `MAX_EXPERIMENTS_PER_CYCLE` mặc định 20, từ 2 đến 100
+- `ALGORITHM_MIN_TRAIN` mặc định 30
 
 ## Deploy Render
 
@@ -39,7 +48,7 @@ Repository có sẵn `render.yaml` để tạo **Web Service** cho API. Tạo Bl
 - Build Command: `pip install -r dice_ai_research/requirements.txt`
 - Start Command: `python dice_ai_research/worker.py`
 
-Blueprint đặt `KNOWLEDGE_FILE` và `REPORT_FILE` vào thư mục `data/` có thể ghi. File ở đây có thể mất khi deploy/restart. Để lưu bền vững, gắn Persistent Disk tại `/var/data` và đổi hai biến này thành `/var/data/knowledge.json` và `/var/data/latest_report.json`.
+Blueprint đặt `KNOWLEDGE_FILE`, `REPORT_FILE` và database SQLite vào thư mục `data/` có thể ghi. Các file ở đây có thể mất khi deploy/restart. Để lưu bền vững, gắn Persistent Disk tại `/var/data`, rồi đặt `KNOWLEDGE_FILE=/var/data/knowledge.json`, `REPORT_FILE=/var/data/latest_report.json` và `DATABASE_PATH=/var/data/research_scientist.db`.
 
 Nếu đường dẫn cấu hình không ghi được, worker ghi cảnh báo và tự chuyển riêng file đó về `data/` để tiếp tục chạy; dữ liệu ở fallback có thể mất khi deploy/restart. Nếu cả thư mục fallback cũng không ghi được, worker báo lỗi thay vì bỏ qua.
 

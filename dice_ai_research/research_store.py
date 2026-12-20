@@ -1,0 +1,290 @@
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+
+class ResearchStore:
+    def __init__(self, database_path, fallback_path="data/research_scientist.db"):
+        self.database_path = database_path
+        self.fallback_path = fallback_path
+        self._resolved_path = None
+
+    def _initialize_path(self, path):
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+
+        connection = sqlite3.connect(path, timeout=30)
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS research_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS algorithms (
+                    id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    parents_json TEXT NOT NULL,
+                    definition_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS experiments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    algorithm_id TEXT NOT NULL,
+                    dataset_fingerprint TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (algorithm_id) REFERENCES algorithms(id)
+                );
+                CREATE INDEX IF NOT EXISTS experiments_recent
+                    ON experiments(created_at DESC);
+                CREATE TABLE IF NOT EXISTS system_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def initialize(self):
+        if self._resolved_path is not None:
+            return self._resolved_path
+
+        candidates = [self.database_path]
+        if os.path.abspath(self.fallback_path) != os.path.abspath(self.database_path):
+            candidates.append(self.fallback_path)
+
+        for index, path in enumerate(candidates):
+            try:
+                self._initialize_path(path)
+            except (OSError, sqlite3.Error) as error:
+                if index == len(candidates) - 1:
+                    raise
+                logging.warning(
+                    "Cannot initialize research database at %s: %s. "
+                    "Trying fallback path %s; fallback storage may be lost on redeploy.",
+                    path,
+                    error,
+                    self.fallback_path,
+                )
+                continue
+            self._resolved_path = path
+            return path
+
+        raise RuntimeError("Could not initialize a research database")
+
+    @contextmanager
+    def connection(self):
+        path = self.initialize()
+        connection = sqlite3.connect(path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _json(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat()
+
+    def save_event(self, event_type, title, payload):
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO research_events (event_type, title, payload_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (event_type, title, self._json(payload), self._now()),
+            )
+            return cursor.lastrowid
+
+    def register_algorithm(self, name, definition, parents=None, generation=1, status="PROPOSED"):
+        definition_json = self._json(definition)
+        fingerprint = hashlib.sha256(definition_json.encode("utf-8")).hexdigest()
+        now = self._now()
+        with self.connection() as connection:
+            existing = connection.execute(
+                "SELECT id FROM algorithms WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+            if existing:
+                return existing["id"]
+
+            algorithm_id = str(uuid.uuid4())
+            connection.execute(
+                """
+                INSERT INTO algorithms
+                    (id, fingerprint, name, generation, parents_json, definition_json,
+                     status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    algorithm_id,
+                    fingerprint,
+                    name,
+                    generation,
+                    self._json(parents or []),
+                    definition_json,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            return algorithm_id
+
+    def update_algorithm_status(self, algorithm_id, status):
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE algorithms SET status = ?, updated_at = ? WHERE id = ?",
+                (status, self._now(), algorithm_id),
+            )
+
+    def save_experiment(self, algorithm_id, dataset_fingerprint, metrics, status):
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO experiments
+                    (algorithm_id, dataset_fingerprint, metrics_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (algorithm_id, dataset_fingerprint, self._json(metrics), status, self._now()),
+            )
+            return cursor.lastrowid
+
+    def get_experiment(self, algorithm_id, dataset_fingerprint):
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT metrics_json, status
+                FROM experiments
+                WHERE algorithm_id = ? AND dataset_fingerprint = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (algorithm_id, dataset_fingerprint),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "metrics": json.loads(row["metrics_json"]),
+            "status": row["status"],
+        }
+
+    def save_state(self, key, value):
+        with self.connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO system_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, self._json(value), self._now()),
+            )
+
+    def get_state(self, key, default=None):
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT value_json FROM system_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return json.loads(row["value_json"]) if row else default
+
+    def list_algorithms(self, limit=100, status=None):
+        limit = min(1000, max(1, int(limit)))
+        query = "SELECT * FROM algorithms"
+        parameters = []
+        if status:
+            query += " WHERE status = ?"
+            parameters.append(status)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        parameters.append(limit)
+        with self.connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "generation": row["generation"],
+                "parents": json.loads(row["parents_json"]),
+                "definition": json.loads(row["definition_json"]),
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def list_experiments(self, limit=100):
+        limit = min(1000, max(1, int(limit)))
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, algorithm_id, dataset_fingerprint, metrics_json, status, created_at
+                FROM experiments
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "algorithm_id": row["algorithm_id"],
+                "dataset_fingerprint": row["dataset_fingerprint"],
+                "metrics": json.loads(row["metrics_json"]),
+                "status": row["status"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def list_recent_events(self, limit=50):
+        limit = min(1000, max(1, int(limit)))
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, event_type, title, payload_json, created_at
+                FROM research_events
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "event_type": row["event_type"],
+                "title": row["title"],
+                "payload": json.loads(row["payload_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
