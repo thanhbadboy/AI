@@ -31,6 +31,8 @@ Repository có sẵn `render.yaml` để tạo đúng loại **Background Worker
 
 Blueprint đặt `KNOWLEDGE_FILE` và `REPORT_FILE` vào thư mục `data/` có thể ghi. File ở đây có thể mất khi deploy/restart. Để lưu bền vững, gắn Persistent Disk tại `/var/data` và đổi hai biến này thành `/var/data/knowledge.json` và `/var/data/latest_report.json`.
 
+Nếu đường dẫn cấu hình không ghi được, worker ghi cảnh báo và tự chuyển riêng file đó về `data/` để tiếp tục chạy; dữ liệu ở fallback có thể mất khi deploy/restart. Nếu cả thư mục fallback cũng không ghi được, worker báo lỗi thay vì bỏ qua.
+
 Khắc phục lỗi deploy thường gặp:
 
 - `PermissionError: ... '/var/data'`: đường dẫn `/var/data` chưa được mount bằng Persistent Disk hoặc mount path không khớp. Gắn disk đúng mount path, hoặc bỏ hai biến môi trường trên để dùng thư mục `data/` mặc định.

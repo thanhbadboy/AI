@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import tempfile
 import time
 
 from config import INTERVAL_SECONDS, KNOWLEDGE_FILE, REPORT_FILE
@@ -14,6 +15,43 @@ from knowledge_base import save_knowledge
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+_output_paths = None
+
+
+def _ensure_writable(path):
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryFile(dir=folder):
+        pass
+
+
+def _resolve_output_path(path, fallback):
+    try:
+        _ensure_writable(path)
+    except OSError as error:
+        if os.path.abspath(path) == os.path.abspath(fallback):
+            raise
+        _ensure_writable(fallback)
+        logging.warning(
+            "Cannot write to %s: %s. Using %s instead; fallback storage may be "
+            "lost on redeploy. Mount a Persistent Disk to retain data.",
+            path,
+            error,
+            fallback,
+        )
+        return fallback
+    return path
+
+
+def _get_output_paths():
+    global _output_paths
+    if _output_paths is None:
+        _output_paths = (
+            _resolve_output_path(KNOWLEDGE_FILE, "data/knowledge.json"),
+            _resolve_output_path(REPORT_FILE, "data/latest_report.json"),
+        )
+    return _output_paths
+
 
 def write_json(path, data):
     folder = os.path.dirname(path)
@@ -26,6 +64,7 @@ def write_json(path, data):
 
 
 def run_once():
+    knowledge_file, report_file = _get_output_paths()
     logging.info("Fetching API records...")
     raw = fetch_records()
     records, rejected = validate_records(raw)
@@ -44,8 +83,8 @@ def run_once():
         "valid_records": len(records),
         "rejected_records": rejected,
     }
-    save_knowledge(KNOWLEDGE_FILE, research, hypotheses, evaluation, gemini_report)
-    write_json(REPORT_FILE, report)
+    save_knowledge(knowledge_file, research, hypotheses, evaluation, gemini_report)
+    write_json(report_file, report)
     logging.info("Research cycle complete: received=%d valid=%d rejected=%d", len(raw), len(records), rejected)
     logging.info("Distinct ordered triples observed: %d", research["ordered_triple_count_seen"])
     logging.info("Gemini report: %s", gemini_report[:1000].replace("\n", " "))
