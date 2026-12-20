@@ -2,7 +2,9 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
+from http.server import ThreadingHTTPServer
 
 from config import INTERVAL_SECONDS, KNOWLEDGE_FILE, REPORT_FILE
 from collector import fetch_records
@@ -12,6 +14,7 @@ from hypothesis_engine import propose_hypotheses
 from experiment_lab import evaluate_baselines
 from gemini_ai import research_with_gemini
 from knowledge_base import save_knowledge
+from report_api import make_report_handler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -90,7 +93,7 @@ def run_once():
     logging.info("Gemini report: %s", gemini_report[:1000].replace("\n", " "))
 
 
-if __name__ == "__main__":
+def run_research_loop():
     logging.info("DICE AI RESEARCH SCIENTIST STARTED")
     while True:
         try:
@@ -98,3 +101,19 @@ if __name__ == "__main__":
         except Exception:
             logging.exception("Research cycle failed")
         time.sleep(INTERVAL_SECONDS)
+
+
+def run_server():
+    _, report_file = _get_output_paths()
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(
+        ("0.0.0.0", port),
+        make_report_handler(report_file),
+    )
+    logging.info("Report API listening on port %d", port)
+    threading.Thread(target=run_research_loop, name="research-loop", daemon=True).start()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    run_server()

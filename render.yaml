@@ -1,9 +1,10 @@
 services:
-  - type: worker
-    name: dice-ai-research-worker
+  - type: web
+    name: dice-ai-research-api
     runtime: python
     buildCommand: pip install -r dice_ai_research/requirements.txt
     startCommand: python dice_ai_research/worker.py
+    healthCheckPath: /health
     envVars:
       - key: KNOWLEDGE_FILE
         value: data/knowledge.json

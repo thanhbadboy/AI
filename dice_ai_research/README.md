@@ -1,6 +1,13 @@
-# Dice AI Research Scientist
+# Dice AI Research API
 
-Python Background Worker đọc JSON từ API xúc xắc, kiểm tra dữ liệu, tạo thống kê mô tả, giả thuyết và gửi **thống kê tổng hợp** sang Gemini để phản biện nghiên cứu. Không lưu bản ghi vòng thô vào knowledge base.
+Python service đọc JSON từ API xúc xắc, kiểm tra dữ liệu, tạo thống kê mô tả, giả thuyết và gửi **thống kê tổng hợp** sang Gemini để phản biện nghiên cứu. API trả về báo cáo JSON mới nhất; worker nghiên cứu chạy định kỳ mỗi 300 giây. Không lưu bản ghi vòng thô vào knowledge base.
+
+## API
+
+- `GET /report`: trả toàn bộ báo cáo gần nhất, gồm `research`, `hypotheses`, `evaluation`, `gemini_report` và metadata.
+- `GET /health`: health check cho Render.
+
+`/report` trả HTTP 503 với `{"error":"report_not_ready"}` cho đến khi chu kỳ nghiên cứu đầu tiên hoàn tất. Endpoint hiện không yêu cầu xác thực.
 
 ## Chạy local
 
@@ -12,6 +19,8 @@ pip install -r requirements.txt
 python worker.py
 ```
 
+Mở `http://localhost:10000/report` để lấy JSON báo cáo.
+
 ## Biến môi trường
 
 - `API_URL` mặc định `https://apiii-iwn2.onrender.com/api/rounds`
@@ -19,12 +28,13 @@ python worker.py
 - `GEMINI_API_KEY` Gemini API key (để trống thì chạy thống kê Python, bỏ qua Gemini)
 - `GEMINI_MODEL` mặc định `gemini-3.5-flash-lite`; thay bằng model đang được API key của bạn hỗ trợ nếu cần
 - `INTERVAL_SECONDS` mặc định 300, tối thiểu 60
+- `PORT` cổng HTTP, mặc định 10000
 - `KNOWLEDGE_FILE` mặc định `data/knowledge.json`
 - `REPORT_FILE` mặc định `data/latest_report.json`
 
 ## Deploy Render
 
-Repository có sẵn `render.yaml` để tạo đúng loại **Background Worker**. Tạo Blueprint trên Render từ repository này; nhập `GEMINI_API_KEY` khi được yêu cầu. Nếu tạo service thủ công, để `Root Directory` trống và dùng:
+Repository có sẵn `render.yaml` để tạo **Web Service** cho API. Tạo Blueprint trên Render từ repository này; nhập `GEMINI_API_KEY` khi được yêu cầu. Nếu tạo service thủ công, để `Root Directory` trống và dùng:
 
 - Build Command: `pip install -r dice_ai_research/requirements.txt`
 - Start Command: `python dice_ai_research/worker.py`
@@ -33,10 +43,7 @@ Blueprint đặt `KNOWLEDGE_FILE` và `REPORT_FILE` vào thư mục `data/` có 
 
 Nếu đường dẫn cấu hình không ghi được, worker ghi cảnh báo và tự chuyển riêng file đó về `data/` để tiếp tục chạy; dữ liệu ở fallback có thể mất khi deploy/restart. Nếu cả thư mục fallback cũng không ghi được, worker báo lỗi thay vì bỏ qua.
 
-Khắc phục lỗi deploy thường gặp:
-
-- `PermissionError: ... '/var/data'`: đường dẫn `/var/data` chưa được mount bằng Persistent Disk hoặc mount path không khớp. Gắn disk đúng mount path, hoặc bỏ hai biến môi trường trên để dùng thư mục `data/` mặc định.
-- `No open ports detected`: service được tạo nhầm thành **Web Service**. Đổi sang **Background Worker**; worker này không mở cổng HTTP.
+Lấy URL public của service trên Render và thêm `/report`, ví dụ `https://<service>.onrender.com/report`.
 
 ## Giới hạn quan trọng
 
