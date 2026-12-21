@@ -6,6 +6,75 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
+_ALGORITHM_RESULT_FIELDS = {
+    "dataset_fingerprint",
+    "candidates_generated",
+    "evaluated",
+    "results",
+    "online_predictions",
+    "online_verification",
+    "independent_verification_lab",
+    "failure_analysis",
+    "data_drift",
+    "confidence_assessment",
+    "skeptical_review",
+    "multiple_testing",
+    "experiment_queue",
+    "best_candidate",
+    "verification",
+    "baselines",
+    "warning",
+}
+
+
+def _algorithm_only_report(report_payload):
+    if report_payload.get("report_type") == "algorithm_research":
+        source = report_payload.get("algorithm_research")
+        dataset = report_payload.get("dataset")
+        if not isinstance(source, dict) or not isinstance(dataset, dict):
+            raise ValueError("algorithm research section is missing")
+        generated_at = report_payload.get("generated_at")
+        dataset = {
+            key: dataset[key]
+            for key in ("fingerprint", "valid_records")
+            if key in dataset
+        }
+    else:
+        source = report_payload.get("algorithm_evolution")
+        if not isinstance(source, dict):
+            raise ValueError("algorithm evolution results are missing")
+        ai_research = report_payload.get("ai_research")
+        ai_research = ai_research if isinstance(ai_research, dict) else {}
+        collection = report_payload.get("collection")
+        collection = collection if isinstance(collection, dict) else {}
+        dataset = {
+            "fingerprint": source.get("dataset_fingerprint"),
+            "valid_records": report_payload.get("valid_records"),
+        }
+        source = {
+            **source,
+            "ai_proposals": ai_research.get("algorithm_proposals", []),
+            "ai_status": ai_research.get("status", "unknown"),
+            "learning_feedback_used": ai_research.get("learning_feedback_used", 0),
+            "limitations": ai_research.get("limitations", []),
+        }
+        generated_at = collection.get("fetched_at")
+    algorithm_research = {
+        key: value
+        for key, value in source.items()
+        if key in _ALGORITHM_RESULT_FIELDS
+    }
+    for key in ("ai_proposals", "ai_status", "learning_feedback_used", "limitations"):
+        if key in source:
+            algorithm_research[key] = source[key]
+    return {
+        "report_type": "algorithm_research",
+        "generated_at": generated_at,
+        "dataset": dataset,
+        "algorithm_research": algorithm_research,
+    }
+
+
 def make_report_handler(report_path, research_store=None):
     class ReportHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -35,7 +104,8 @@ def make_report_handler(report_path, research_store=None):
                 )
                 return
             if route == "/report":
-                self._serve_report(include_body)
+                summary = parse_qs(request.query).get("summary", ["false"])[0].lower() == "true"
+                self._serve_report(include_body, summary=summary)
                 return
             if route in {
                 "/api/algorithms",
@@ -49,7 +119,7 @@ def make_report_handler(report_path, research_store=None):
                 return
             self._send_json(404, {"error": "not_found"}, include_body)
 
-        def _serve_report(self, include_body):
+        def _serve_report(self, include_body, summary=False):
             try:
                 report = Path(report_path).read_bytes()
             except FileNotFoundError:
@@ -61,11 +131,38 @@ def make_report_handler(report_path, research_store=None):
                 return
 
             try:
-                json.loads(report)
+                report_payload = _algorithm_only_report(json.loads(report))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 logging.exception("The latest report is not valid JSON")
                 self._send_json(500, {"error": "report_invalid_json"}, include_body)
                 return
+            except (AttributeError, TypeError, ValueError):
+                logging.warning("The latest report has no algorithm research results")
+                self._send_json(
+                    500,
+                    {"error": "algorithm_research_unavailable"},
+                    include_body,
+                )
+                return
+            if summary:
+                algorithm_research = report_payload["algorithm_research"]
+                algorithm_research.pop("experiment_queue", None)
+                results = algorithm_research.get("results")
+                for candidate in results if isinstance(results, list) else []:
+                    if not isinstance(candidate, dict):
+                        continue
+                    metrics = candidate.get("metrics")
+                    if isinstance(metrics, dict):
+                        metrics.pop("log_loss_samples", None)
+                        metrics.pop("window_log_losses", None)
+                baselines = algorithm_research.get("baselines")
+                if isinstance(baselines, dict):
+                    for metrics in baselines.values():
+                        if isinstance(metrics, dict):
+                            metrics.pop("log_loss_samples", None)
+                            metrics.pop("window_log_losses", None)
+                report_payload["algorithm_research"] = algorithm_research
+            report = json.dumps(report_payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(200, report, include_body)
 
         def _serve_research_data(self, route, query, include_body):

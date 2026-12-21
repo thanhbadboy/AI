@@ -1,3 +1,6 @@
+import math
+import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,6 +51,51 @@ class ResearchStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.store.get_state("cycle_count"), 4)
 
+    def test_algorithm_learning_feedback_includes_previous_definition_and_results(self):
+        algorithm_id = self.store.register_algorithm(
+            "window_candidate",
+            {"family": "window_empirical", "alpha": 1.0, "window": 20},
+        )
+        self.store.update_algorithm_status(algorithm_id, "ELIMINATED")
+        self.store.save_experiment(
+            algorithm_id,
+            "history-hash",
+            {
+                "metrics": {
+                    "status": "ok",
+                    "samples": 50,
+                    "log_loss": 2.4,
+                    "brier_score": 0.9,
+                    "accuracy": 0.1,
+                    "log_loss_samples": [1.0, 2.0],
+                },
+                "comparison": {"status": "WEAK", "verified": False},
+                "hypothesis": "Recent results may contain a temporary shift.",
+                "basis": "The last 20 outcomes differ from the full-history counts.",
+            },
+            "ELIMINATED",
+        )
+
+        feedback = self.store.list_algorithm_learning_feedback(limit=1)
+
+        self.assertEqual(len(feedback), 1)
+        self.assertEqual(feedback[0]["algorithm_name"], "window_candidate")
+        self.assertEqual(
+            feedback[0]["definition"],
+            {"family": "window_empirical", "alpha": 1.0, "window": 20},
+        )
+        self.assertEqual(feedback[0]["algorithm_status"], "ELIMINATED")
+        self.assertEqual(feedback[0]["metrics"]["log_loss"], 2.4)
+        self.assertEqual(
+            feedback[0]["hypothesis"],
+            "Recent results may contain a temporary shift.",
+        )
+        self.assertEqual(
+            feedback[0]["basis"],
+            "The last 20 outcomes differ from the full-history counts.",
+        )
+        self.assertNotIn("log_loss_samples", feedback[0]["metrics"])
+
     def test_prediction_ledger_locks_and_reconciles(self):
         algorithm_id = self.store.register_algorithm(
             "empirical",
@@ -72,7 +120,111 @@ class ResearchStoreTests(unittest.TestCase):
         prediction = self.store.list_predictions()[0]
         self.assertEqual(prediction["id"], prediction_id)
         self.assertEqual(prediction["outcome_total"], 10)
+        self.assertAlmostEqual(prediction["outcome_log_loss"], -math.log(1 / 16))
+        self.assertIsNotNone(prediction["outcome_brier_score"])
+        self.assertEqual(prediction["outcome_correct"], 0)
+        self.assertAlmostEqual(prediction["outcome_accuracy"], 1 / 16)
         self.assertEqual(len(self.store.list_predictions(pending_only=True)), 0)
+
+    def test_prediction_requires_a_round_and_normalized_probabilities(self):
+        algorithm_id = self.store.register_algorithm(
+            "uniform",
+            {"family": "uniform"},
+        )
+        with self.assertRaisesRegex(ValueError, "round_no is required"):
+            self.store.save_prediction(algorithm_id, [1 / 16] * 16)
+        with self.assertRaisesRegex(ValueError, "normalized distribution"):
+            self.store.save_prediction(algorithm_id, [0.5] * 16, round_no=42)
+
+    def test_existing_scored_ledger_rows_are_migrated_with_metrics(self):
+        legacy_path = str(Path(self.temp_dir.name) / "legacy.db")
+        probabilities = [1 / 16] * 16
+        with sqlite3.connect(legacy_path) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE algorithms (id TEXT PRIMARY KEY);
+                CREATE TABLE prediction_ledger (
+                    id TEXT PRIMARY KEY,
+                    algorithm_id TEXT NOT NULL,
+                    session TEXT,
+                    round_no TEXT,
+                    predicted_probabilities_json TEXT NOT NULL,
+                    predicted_top_total INTEGER,
+                    predicted_at TEXT NOT NULL,
+                    outcome_total INTEGER,
+                    scored_at TEXT,
+                    locked INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO algorithms (id) VALUES ('legacy-algorithm');
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO prediction_ledger
+                    (id, algorithm_id, session, round_no, predicted_probabilities_json,
+                     predicted_top_total, predicted_at, outcome_total, scored_at, locked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    "legacy-prediction",
+                    "legacy-algorithm",
+                    "session",
+                    "1",
+                    json.dumps(probabilities),
+                    3,
+                    "2026-01-01T00:00:00+00:00",
+                    10,
+                    "2026-01-01T00:01:00+00:00",
+                ),
+            )
+
+        migrated_store = ResearchStore(legacy_path)
+        migrated_store.initialize()
+        prediction = migrated_store.list_predictions()[0]
+
+        self.assertAlmostEqual(prediction["outcome_log_loss"], -math.log(1 / 16))
+        self.assertAlmostEqual(prediction["outcome_accuracy"], 1 / 16)
+        self.assertEqual(migrated_store.get_online_metrics("legacy-algorithm")["samples"], 1)
+
+    def test_missing_result_retries_then_matches_without_overwriting_prediction(self):
+        algorithm_id = self.store.register_algorithm(
+            "uniform",
+            {"family": "uniform"},
+        )
+        probabilities = [1 / 16] * 16
+        prediction_id = self.store.save_prediction(
+            algorithm_id,
+            probabilities,
+            session="session-a",
+            round_no=42,
+        )
+
+        self.assertEqual(
+            self.store.reconcile_predictions([
+                {"session": "session-b", "round_no": 42, "total": 10},
+            ]),
+            0,
+        )
+        pending = self.store.list_predictions(pending_only=True)[0]
+        self.assertEqual(pending["retry_count"], 1)
+
+        self.assertEqual(
+            self.store.reconcile_predictions([
+                {"session": "session-a", "round_no": "42", "total": 10},
+            ]),
+            1,
+        )
+        reconciled = self.store.list_predictions()[0]
+        self.assertEqual(reconciled["id"], prediction_id)
+        self.assertEqual(reconciled["probabilities"], probabilities)
+        self.assertEqual(reconciled["outcome_total"], 10)
+        self.assertEqual(
+            self.store.reconcile_predictions([
+                {"session": "session-a", "round_no": 42, "total": 12},
+            ]),
+            0,
+        )
+        self.assertEqual(self.store.list_predictions()[0]["outcome_total"], 10)
 
     def test_experiment_queue_deduplicates_and_resumes(self):
         definition = {"family": "window_empirical", "window": 30}
@@ -108,6 +260,8 @@ class ResearchStoreTests(unittest.TestCase):
         self.assertEqual(metrics["status"], "OK")
         self.assertEqual(metrics["samples"], 25)
         self.assertGreater(metrics["log_loss"], 0)
+        self.assertGreater(metrics["brier_score"], 0)
+        self.assertEqual(metrics["accuracy"], 1 / 16)
 
     def test_unwritable_database_uses_explicit_fallback(self):
         fallback_path = str(Path(self.temp_dir.name) / "fallback" / "research.db")

@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 
 from config import (
@@ -16,14 +17,11 @@ from config import (
 )
 from collector import fetch_records
 from validator import validate_records
-from research_lab import run_research
+from research_lab import analyze_sequence_history, run_research
 from hypothesis_engine import propose_hypotheses
 from experiment_lab import evaluate_baselines
 from algorithm_pipeline import run_algorithm_experiments
-from gemini_ai import (
-    propose_algorithms_with_gemini,
-    research_with_gemini,
-)
+from model_ai import analyze_full_history_with_model
 from knowledge_base import save_knowledge
 from report_api import make_report_handler
 from research_store import ResearchStore
@@ -81,34 +79,43 @@ def write_json(path, data):
 
 def run_once():
     knowledge_file, report_file = _get_output_paths()
+    fetched_at = datetime.now(timezone.utc).isoformat()
     logging.info("Stage 1/10: collecting and validating data")
     logging.info("Fetching API records...")
     raw = fetch_records()
     records, rejected = validate_records(raw)
     if not records:
         raise ValueError("API trả về 0 bản ghi hợp lệ; kiểm tra schema và Logs.")
+    reconciled_predictions = research_store.reconcile_predictions(records)
+    logging.info("Reconciled %d online predictions against fetched results", reconciled_predictions)
 
     logging.info("Stage 2/10: analyzing data and generating hypotheses")
     research = run_research(records)
+    sequence_analysis = analyze_sequence_history(records)
     hypotheses = propose_hypotheses(research)
     evaluation = evaluate_baselines(records)
+    algorithm_feedback = research_store.list_algorithm_learning_feedback(limit=100)
 
     logging.info("Stage 3-5/10: generating, combining, and testing algorithms")
-    gemini_proposals = propose_algorithms_with_gemini(
+    ai_research = analyze_full_history_with_model(
+        records,
         research,
-        hypotheses,
+        sequence_analysis,
         evaluation,
+        algorithm_feedback,
     )
     algorithm_experiments = run_algorithm_experiments(
         records,
         research_store,
         max_experiments=MAX_EXPERIMENTS_PER_CYCLE,
         min_train=ALGORITHM_MIN_TRAIN,
-        gemini_proposals=gemini_proposals,
+        model_proposals=ai_research["algorithm_proposals"],
+        predictions_reconciled=True,
     )
     logging.info(
         "Stage 6-8/10: critical review, verification, and improvement proposals"
     )
+    ai_hypotheses = ai_research["hypotheses"]
     cycle_count = research_store.get_state("cycle_count", 0) + 1
     best_candidate = algorithm_experiments["best_candidate"]
     if algorithm_experiments["verification"]["status"] == "PROMISING" and best_candidate:
@@ -117,26 +124,38 @@ def run_once():
             "on a later dataset window."
         )
     else:
-        next_topic = hypotheses[(cycle_count - 1) % len(hypotheses)]["question"]
+        if ai_hypotheses:
+            ai_question = ai_hypotheses[
+                (cycle_count - 1) % len(ai_hypotheses)
+            ].get("question")
+            next_topic = (
+                str(ai_question).strip()
+                if isinstance(ai_question, str) and ai_question.strip()
+                else hypotheses[(cycle_count - 1) % len(hypotheses)]["question"]
+            )
+        else:
+            next_topic = hypotheses[(cycle_count - 1) % len(hypotheses)]["question"]
     research_store.save_state("cycle_count", cycle_count)
     research_store.save_state("next_research_topic", next_topic)
-    review_context = {
-        "outcome_baseline": evaluation,
-        "algorithm_experiments": algorithm_experiments,
-        "next_research_topic": next_topic,
-    }
-    gemini_report = research_with_gemini(research, hypotheses, review_context)
+    ai_research["candidate_evaluations"] = algorithm_experiments["results"]
+    ai_research["best_candidate"] = algorithm_experiments["best_candidate"]
+    ai_research["verification"] = algorithm_experiments["verification"]
+    ai_report = ai_research["summary"]
 
     report = {
-        "research": research,
-        "hypotheses": hypotheses,
-        "evaluation": evaluation,
-        "algorithm_evolution": algorithm_experiments,
-        "next_research_topic": next_topic,
-        "gemini_report": gemini_report,
-        "received_records": len(raw),
-        "valid_records": len(records),
-        "rejected_records": rejected,
+        "report_type": "algorithm_research",
+        "generated_at": fetched_at,
+        "dataset": {
+            "fingerprint": algorithm_experiments["dataset_fingerprint"],
+            "valid_records": len(records),
+        },
+        "algorithm_research": {
+            **algorithm_experiments,
+            "ai_proposals": ai_research["algorithm_proposals"],
+            "ai_status": ai_research["status"],
+            "learning_feedback_used": ai_research["learning_feedback_used"],
+            "limitations": ai_research["limitations"],
+        },
     }
     research_store.save_event(
         "ALGORITHM_EXPERIMENTS",
@@ -158,7 +177,7 @@ def run_once():
             "next_research_topic": next_topic,
         },
     )
-    save_knowledge(knowledge_file, research, hypotheses, evaluation, gemini_report)
+    save_knowledge(knowledge_file, research, hypotheses, evaluation, ai_report)
     write_json(report_file, report)
     logging.info(
         "Stage 9-10/10: knowledge saved; next research topic: %s",
@@ -166,17 +185,19 @@ def run_once():
     )
     logging.info("Research cycle complete: received=%d valid=%d rejected=%d", len(raw), len(records), rejected)
     logging.info("Distinct ordered triples observed: %d", research["ordered_triple_count_seen"])
-    logging.info("Gemini report: %s", gemini_report[:1000].replace("\n", " "))
+    logging.info("Research model report: %s", ai_report[:1000].replace("\n", " "))
 
 
 def run_research_loop():
     logging.info("DICE AI RESEARCH SCIENTIST STARTED")
     while True:
+        cycle_started = time.monotonic()
         try:
             run_once()
         except Exception:
             logging.exception("Research cycle failed")
-        time.sleep(INTERVAL_SECONDS)
+        remaining_delay = max(0.0, INTERVAL_SECONDS - (time.monotonic() - cycle_started))
+        time.sleep(remaining_delay)
 
 
 def run_server():

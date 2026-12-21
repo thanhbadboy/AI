@@ -21,6 +21,7 @@ class ResearchStore:
             os.makedirs(folder, exist_ok=True)
 
         connection = sqlite3.connect(path, timeout=30)
+        connection.row_factory = sqlite3.Row
         try:
             connection.executescript(
                 """
@@ -67,7 +68,13 @@ class ResearchStore:
                     predicted_top_total INTEGER,
                     predicted_at TEXT NOT NULL,
                     outcome_total INTEGER,
+                    outcome_log_loss REAL,
+                    outcome_brier_score REAL,
+                    outcome_correct INTEGER,
+                    outcome_accuracy REAL,
                     scored_at TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    last_checked_at TEXT,
                     locked INTEGER NOT NULL DEFAULT 1,
                     FOREIGN KEY (algorithm_id) REFERENCES algorithms(id),
                     UNIQUE(algorithm_id, session, round_no)
@@ -91,6 +98,64 @@ class ResearchStore:
                     ON experiment_queue(status, priority DESC, created_at);
                 """
             )
+            existing_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(prediction_ledger)")
+            }
+            migrations = {
+                "outcome_log_loss": "REAL",
+                "outcome_brier_score": "REAL",
+                "outcome_correct": "INTEGER",
+                "outcome_accuracy": "REAL",
+                "retry_count": "INTEGER NOT NULL DEFAULT 0",
+                "last_checked_at": "TEXT",
+            }
+            for column, column_type in migrations.items():
+                if column not in existing_columns:
+                    connection.execute(
+                        f"ALTER TABLE prediction_ledger ADD COLUMN {column} {column_type}"
+                    )
+            unscored = connection.execute(
+                """
+                SELECT id, predicted_probabilities_json, predicted_top_total, outcome_total
+                FROM prediction_ledger
+                WHERE outcome_total IS NOT NULL
+                  AND (outcome_log_loss IS NULL OR outcome_brier_score IS NULL
+                       OR outcome_correct IS NULL OR outcome_accuracy IS NULL)
+                """
+            ).fetchall()
+            for prediction in unscored:
+                probabilities = json.loads(prediction["predicted_probabilities_json"])
+                position = int(prediction["outcome_total"]) - 3
+                if len(probabilities) != 16 or not 0 <= position < len(probabilities):
+                    continue
+                actual_probability = max(float(probabilities[position]), 1e-15)
+                log_loss = -math.log(actual_probability)
+                brier_score = sum(
+                    (float(probability) - (1.0 if index == position else 0.0)) ** 2
+                    for index, probability in enumerate(probabilities)
+                ) / len(probabilities)
+                maximum = max(float(value) for value in probabilities)
+                tied_indices = [
+                    index for index, value in enumerate(probabilities)
+                    if math.isclose(float(value), maximum, rel_tol=0.0, abs_tol=1e-15)
+                ]
+                expected_accuracy = 1.0 / len(tied_indices) if position in tied_indices else 0.0
+                connection.execute(
+                    """
+                    UPDATE prediction_ledger
+                    SET outcome_log_loss = ?, outcome_brier_score = ?, outcome_correct = ?,
+                        outcome_accuracy = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        log_loss,
+                        brier_score,
+                        int(prediction["predicted_top_total"] == int(prediction["outcome_total"])),
+                        expected_accuracy,
+                        prediction["id"],
+                    ),
+                )
             connection.commit()
         finally:
             connection.close()
@@ -144,6 +209,17 @@ class ResearchStore:
     @staticmethod
     def _now():
         return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _round_key(value):
+        if isinstance(value, int):
+            return str(value)
+        if not isinstance(value, str):
+            return str(value)
+        try:
+            return str(int(value.strip()))
+        except ValueError:
+            return value
 
     def save_event(self, event_type, title, payload):
         with self.connection() as connection:
@@ -250,12 +326,20 @@ class ResearchStore:
         return json.loads(row["value_json"]) if row else default
 
     def save_prediction(self, algorithm_id, probabilities, session=None, round_no=None):
+        if round_no is None:
+            raise ValueError("round_no is required for a verifiable prediction")
         if not isinstance(probabilities, list) or not probabilities:
             raise ValueError("probabilities must be a non-empty list")
+        if (
+            len(probabilities) != 16
+            or any(not math.isfinite(float(value)) or float(value) < 0 for value in probabilities)
+            or not math.isclose(sum(float(value) for value in probabilities), 1.0, abs_tol=1e-8)
+        ):
+            raise ValueError("probabilities must be a normalized distribution over totals 3-18")
         top_total = 3 + max(range(len(probabilities)), key=probabilities.__getitem__)
         now = self._now()
         session_key = str(session) if session is not None else None
-        round_key = str(round_no) if round_no is not None else None
+        round_key = self._round_key(round_no)
         fingerprint = hashlib.sha256(
             self._json({
                 "algorithm_id": algorithm_id,
@@ -297,36 +381,96 @@ class ResearchStore:
         reconciled = 0
         now = self._now()
         with self.connection() as connection:
+            pending = connection.execute(
+                """
+                SELECT id, algorithm_id, session, round_no, predicted_top_total,
+                       predicted_probabilities_json
+                FROM prediction_ledger
+                WHERE outcome_total IS NULL AND locked = 1
+                """
+            ).fetchall()
+            records_by_round = {}
             for row in records:
                 round_no = row.get("round_no")
-                session = row.get("session")
                 if round_no is None:
                     continue
-                candidates = connection.execute(
-                    """
-                    SELECT id, predicted_probabilities_json
-                    FROM prediction_ledger
-                    WHERE round_no = ? AND outcome_total IS NULL
-                      AND (session IS NULL OR session = ?)
-                    """,
-                    (str(round_no), str(session) if session is not None else None),
-                ).fetchall()
-                for prediction in candidates:
-                    probabilities = json.loads(prediction["predicted_probabilities_json"])
+                try:
                     total = int(row["total"])
-                    position = total - 3
-                    predicted_probability = (
-                        probabilities[position] if 0 <= position < len(probabilities) else None
-                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not 3 <= total <= 18:
+                    continue
+                records_by_round.setdefault(self._round_key(round_no), []).append(row)
+
+            for prediction in pending:
+                matches = records_by_round.get(self._round_key(prediction["round_no"]), [])
+                if prediction["session"] is not None:
+                    same_session = [
+                        row for row in matches
+                        if row.get("session") is not None
+                        and str(row["session"]) == prediction["session"]
+                    ]
+                    if len(same_session) == 1:
+                        matches = same_session
+                    elif same_session:
+                        matches = []
+                    elif len(matches) == 1 and matches[0].get("session") is None:
+                        pass
+                    else:
+                        matches = []
+                elif len(matches) != 1:
+                    matches = []
+
+                if not matches:
                     connection.execute(
                         """
                         UPDATE prediction_ledger
-                        SET outcome_total = ?, scored_at = ?
-                        WHERE id = ? AND locked = 1
+                        SET retry_count = retry_count + 1, last_checked_at = ?
+                        WHERE id = ? AND outcome_total IS NULL AND locked = 1
                         """,
-                        (total, now, prediction["id"]),
+                        (now, prediction["id"]),
                     )
-                    reconciled += 1
+                    continue
+
+                row = matches[0]
+                total = int(row["total"])
+                probabilities = json.loads(prediction["predicted_probabilities_json"])
+                position = total - 3
+                if len(probabilities) != 16 or not 0 <= position < len(probabilities):
+                    raise ValueError(f"Invalid stored prediction distribution: {prediction['id']}")
+                actual_probability = max(float(probabilities[position]), 1e-15)
+                log_loss = -math.log(actual_probability)
+                brier_score = sum(
+                    (float(probability) - (1.0 if index == position else 0.0)) ** 2
+                    for index, probability in enumerate(probabilities)
+                ) / len(probabilities)
+                correct = int(prediction["predicted_top_total"] == total)
+                maximum = max(float(value) for value in probabilities)
+                tied_indices = [
+                    index for index, value in enumerate(probabilities)
+                    if math.isclose(float(value), maximum, rel_tol=0.0, abs_tol=1e-15)
+                ]
+                expected_accuracy = 1.0 / len(tied_indices) if position in tied_indices else 0.0
+                cursor = connection.execute(
+                    """
+                    UPDATE prediction_ledger
+                    SET outcome_total = ?, outcome_log_loss = ?,
+                        outcome_brier_score = ?, outcome_correct = ?, outcome_accuracy = ?,
+                        scored_at = ?, last_checked_at = ?
+                    WHERE id = ? AND outcome_total IS NULL AND locked = 1
+                    """,
+                    (
+                        total,
+                        log_loss,
+                        brier_score,
+                        correct,
+                        expected_accuracy,
+                        now,
+                        now,
+                        prediction["id"],
+                    ),
+                )
+                reconciled += cursor.rowcount
         return reconciled
 
     def list_predictions(self, limit=100, pending_only=False):
@@ -349,20 +493,30 @@ class ResearchStore:
                 "predicted_top_total": row["predicted_top_total"],
                 "predicted_at": row["predicted_at"],
                 "outcome_total": row["outcome_total"],
+                "outcome_log_loss": row["outcome_log_loss"],
+                "outcome_brier_score": row["outcome_brier_score"],
+                "outcome_correct": row["outcome_correct"],
+                "outcome_accuracy": row["outcome_accuracy"],
                 "scored_at": row["scored_at"],
+                "retry_count": row["retry_count"],
+                "last_checked_at": row["last_checked_at"],
                 "locked": bool(row["locked"]),
             }
             for row in rows
         ]
 
     def get_online_metrics(self, algorithm_id):
-        predictions = self.list_predictions(limit=1000)
-        scored = [
-            prediction
-            for prediction in predictions
-            if prediction["algorithm_id"] == algorithm_id
-            and prediction["outcome_total"] is not None
-        ]
+        with self.connection() as connection:
+            scored = connection.execute(
+                """
+                SELECT outcome_log_loss, outcome_brier_score, outcome_correct,
+                       outcome_accuracy
+                FROM prediction_ledger
+                WHERE algorithm_id = ? AND outcome_total IS NOT NULL
+                ORDER BY scored_at, id
+                """,
+                (algorithm_id,),
+            ).fetchall()
         if not scored:
             return {
                 "status": "INSUFFICIENT_ONLINE_DATA",
@@ -371,28 +525,17 @@ class ResearchStore:
                 "brier_score": None,
                 "accuracy": None,
             }
-        log_losses = []
-        brier_scores = []
-        correct = 0
-        for prediction in scored:
-            probabilities = prediction["probabilities"]
-            actual = int(prediction["outcome_total"])
-            position = actual - 3
-            actual_probability = (
-                probabilities[position]
-                if 0 <= position < len(probabilities)
-                else 1e-15
-            )
-            log_losses.append(-math.log(max(actual_probability, 1e-15)))
-            brier_scores.append(
-                sum(
-                    (probability - (1.0 if 3 + index == actual else 0.0)) ** 2
-                    for index, probability in enumerate(probabilities)
-                )
-                / len(probabilities)
-            )
-            predicted_top = int(max(range(len(probabilities)), key=probabilities.__getitem__)) + 3
-            correct += int(predicted_top == actual)
+        if any(
+            row["outcome_log_loss"] is None
+            or row["outcome_brier_score"] is None
+            or row["outcome_correct"] is None
+            or row["outcome_accuracy"] is None
+            for row in scored
+        ):
+            raise RuntimeError("Scored ledger row is missing persisted metrics")
+        log_losses = [float(row["outcome_log_loss"]) for row in scored]
+        brier_scores = [float(row["outcome_brier_score"]) for row in scored]
+        correct = sum(float(row["outcome_accuracy"]) for row in scored)
         samples = len(scored)
         return {
             "status": "OK",
@@ -539,6 +682,46 @@ class ResearchStore:
             }
             for row in rows
         ]
+
+    def list_algorithm_learning_feedback(self, limit=100):
+        limit = min(500, max(1, int(limit)))
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT a.name, a.definition_json, a.status AS algorithm_status,
+                       e.dataset_fingerprint, e.metrics_json, e.status AS experiment_status,
+                       e.created_at
+                FROM experiments e
+                JOIN algorithms a ON a.id = e.algorithm_id
+                ORDER BY e.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        feedback = []
+        for row in rows:
+            stored = json.loads(row["metrics_json"])
+            metrics = stored.get("metrics", stored)
+            comparison = stored.get("comparison", {})
+            feedback.append({
+                "algorithm_name": row["name"],
+                "definition": json.loads(row["definition_json"]),
+                "algorithm_status": row["algorithm_status"],
+                "experiment_status": row["experiment_status"],
+                "dataset_fingerprint": row["dataset_fingerprint"],
+                "metrics": {
+                    "status": metrics.get("status"),
+                    "samples": metrics.get("samples"),
+                    "log_loss": metrics.get("log_loss"),
+                    "brier_score": metrics.get("brier_score"),
+                    "accuracy": metrics.get("accuracy"),
+                },
+                "hypothesis": stored.get("hypothesis"),
+                "basis": stored.get("basis"),
+                "comparison": comparison,
+                "created_at": row["created_at"],
+            })
+        return feedback
 
     def list_recent_events(self, limit=50):
         limit = min(1000, max(1, int(limit)))

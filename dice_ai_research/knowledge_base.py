@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from config import MAX_HISTORY
 
 
-def save_knowledge(path, research, hypotheses, evaluation, gemini_report):
+def save_knowledge(path, research, hypotheses, evaluation, ai_report):
     folder = os.path.dirname(path)
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -18,7 +18,7 @@ def save_knowledge(path, research, hypotheses, evaluation, gemini_report):
         "research": research,
         "hypotheses": hypotheses,
         "evaluation": evaluation,
-        "gemini_report": gemini_report,
+        "ai_report": ai_report,
     })
     knowledge["history"] = knowledge["history"][-MAX_HISTORY:]
     os.makedirs(folder or ".", exist_ok=True)

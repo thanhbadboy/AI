@@ -39,29 +39,115 @@ class ReportApiTests(unittest.TestCase):
         with response:
             return response.status, response.headers, response.read()
 
-    def test_report_returns_full_latest_json(self):
+    def test_report_returns_only_algorithm_research_json(self):
         report = {
             "research": {"summary": "findings"},
             "hypotheses": [{"name": "example"}],
             "evaluation": {"baseline": 0.5},
-            "gemini_report": "full report",
+            "ai_report": "full report",
             "received_records": 10,
             "valid_records": 9,
             "rejected_records": 1,
+            "collection": {"fetched_at": "2026-12-21T16:00:00+00:00"},
+            "algorithm_evolution": {
+                "dataset_fingerprint": "dataset-hash",
+                "results": [{"name": "candidate", "metrics": {"log_loss": 1.2}}],
+                "experiment_queue": [{"id": "queue-entry"}],
+                "best_candidate": {"name": "candidate"},
+            },
+            "ai_research": {
+                "status": "ok",
+                "learning_feedback_used": 3,
+                "algorithm_proposals": [{"name": "new-formula"}],
+                "findings": [{"finding": "not part of endpoint output"}],
+            },
         }
         self.report_path.write_text(json.dumps(report), encoding="utf-8")
 
         status, headers, body = self.request("/report")
+        payload = json.loads(body)
 
         self.assertEqual(status, 200)
         self.assertEqual(headers.get_content_type(), "application/json")
-        self.assertEqual(json.loads(body), report)
+        self.assertEqual(
+            set(payload),
+            {"report_type", "generated_at", "dataset", "algorithm_research"},
+        )
+        self.assertEqual(payload["report_type"], "algorithm_research")
+        self.assertEqual(payload["dataset"]["fingerprint"], "dataset-hash")
+        self.assertEqual(payload["dataset"]["valid_records"], 9)
+        self.assertEqual(
+            payload["algorithm_research"]["ai_proposals"],
+            [{"name": "new-formula"}],
+        )
+        self.assertEqual(payload["algorithm_research"]["learning_feedback_used"], 3)
+        self.assertNotIn("research", payload)
+        self.assertNotIn("findings", payload["algorithm_research"])
+
+    def test_algorithm_research_summary_omits_large_details(self):
+        report = {
+            "report_type": "algorithm_research",
+            "generated_at": "2026-12-21T16:00:00+00:00",
+            "dataset": {"fingerprint": "dataset-hash", "valid_records": 10},
+            "algorithm_research": {
+                "findings": [{"finding": "internal only"}],
+                "experiment_queue": [{"id": "large"}],
+                "results": [{
+                    "metrics": {
+                        "log_loss": 0.5,
+                        "log_loss_samples": [0.4, 0.6],
+                        "window_log_losses": [0.5],
+                    },
+                }],
+                "baselines": {
+                    "theoretical": {"log_loss_samples": [0.5]},
+                },
+                "best_candidate": {"name": "candidate"},
+            },
+        }
+        self.report_path.write_text(json.dumps(report), encoding="utf-8")
+
+        status, _, body = self.request("/report?summary=true")
+
+        summary = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            set(summary),
+            {"report_type", "generated_at", "dataset", "algorithm_research"},
+        )
+        algorithm_research = summary["algorithm_research"]
+        self.assertNotIn("findings", algorithm_research)
+        self.assertNotIn("experiment_queue", algorithm_research)
+        self.assertNotIn(
+            "log_loss_samples",
+            algorithm_research["results"][0]["metrics"],
+        )
+        self.assertNotIn(
+            "window_log_losses",
+            algorithm_research["results"][0]["metrics"],
+        )
+        self.assertNotIn(
+            "log_loss_samples",
+            algorithm_research["baselines"]["theoretical"],
+        )
+        self.assertIn("best_candidate", algorithm_research)
 
     def test_report_is_unavailable_until_first_cycle_completes(self):
         status, _, body = self.request("/report")
 
         self.assertEqual(status, 503)
         self.assertEqual(json.loads(body), {"error": "report_not_ready"})
+
+    def test_report_rejects_json_without_algorithm_results(self):
+        self.report_path.write_text(json.dumps({"research": {"summary": "not enough"}}))
+
+        status, _, body = self.request("/report")
+
+        self.assertEqual(status, 500)
+        self.assertEqual(
+            json.loads(body),
+            {"error": "algorithm_research_unavailable"},
+        )
 
     def test_health_endpoint_and_unknown_route(self):
         health_status, _, health_body = self.request("/health")

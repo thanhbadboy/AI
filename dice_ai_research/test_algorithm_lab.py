@@ -9,7 +9,9 @@ from algorithm_lab import (
     evaluate_algorithm,
     generate_candidates,
     independent_verification,
+    paired_log_loss_p_value,
     predict_total,
+    skeptical_review,
     validate_algorithm_definition,
     verify_against_baselines,
     verify_against_theoretical,
@@ -59,6 +61,36 @@ class AlgorithmLabTests(unittest.TestCase):
         self.assertEqual(result["samples"], 10)
         self.assertEqual(result["validation"], "chronological_walk_forward")
         self.assertEqual(len(result["accuracy_wilson_95"]), 2)
+        uniform_result = evaluate_algorithm(
+            records,
+            {"family": "uniform"},
+            min_train=30,
+        )
+        self.assertEqual(uniform_result["accuracy"], 1 / 16)
+
+    def test_paired_log_loss_significance_uses_observed_differences(self):
+        self.assertEqual(paired_log_loss_p_value([0.5, 0.5, 0.5], [1.0, 1.0, 1.0]), 0.0)
+        self.assertEqual(paired_log_loss_p_value([1.0, 1.0], [1.0]), None)
+        p_value = paired_log_loss_p_value([0.8, 1.1, 0.9], [1.0, 1.0, 1.0])
+        self.assertGreater(p_value, 0)
+        self.assertLess(p_value, 1)
+
+    def test_skeptical_review_can_pass_initial_review_but_requires_replication(self):
+        review = skeptical_review(
+            {"status": "ok", "log_loss": 1.0, "brier_score": 0.1},
+            {"baseline": {"status": "ok", "log_loss": 1.2, "brier_score": 0.2}},
+            multiple_testing={
+                "method": "benjamini_hochberg",
+                "alpha": 0.05,
+                "adjusted": [0.01],
+            },
+            candidate_index=0,
+        )
+
+        self.assertEqual(review["status"], "PASSED_INITIAL_REVIEW")
+        self.assertTrue(review["passed_initial_review"])
+        self.assertFalse(review["can_claim_discovery"])
+        self.assertTrue(review["independent_replication_required"])
 
     def test_promising_parent_generates_bounded_mutations(self):
         parent = {
@@ -155,6 +187,81 @@ class AlgorithmLabTests(unittest.TestCase):
                 {"family": "window_empirical", "window": 0}
             )["valid"]
         )
+
+    def test_ai_python_formula_supports_new_expressions_without_running_code(self):
+        definition = {
+            "family": "python_formula",
+            "expression": "max(1e-9, historical * exp(beta * (recent - historical)))",
+            "parameters": {"beta": 20.0},
+        }
+        history_a = [{"total": 3, "dice": (1, 1, 1)}] * 10
+        history_b = [{"total": 18, "dice": (6, 6, 6)}] * 10
+
+        self.assertTrue(validate_algorithm_definition(definition)["valid"])
+        prediction_a = predict_total(history_a, definition)
+        prediction_b = predict_total(history_b, definition)
+        self.assertAlmostEqual(sum(prediction_a), 1.0)
+        self.assertAlmostEqual(sum(prediction_b), 1.0)
+        self.assertNotEqual(prediction_a, prediction_b)
+
+        for expression in (
+            "__import__('os').system('echo unsafe')",
+            "total.__class__",
+            "x for x in [1, 2]",
+        ):
+            result = validate_algorithm_definition({
+                "family": "python_formula",
+                "expression": expression,
+            })
+            self.assertFalse(result["valid"], expression)
+
+    def test_formula_can_explore_double_and_position_transition_features(self):
+        definition = {
+            "family": "python_formula",
+            "expression": (
+                "max(1e-9, theoretical * exp(beta * ("
+                "count_total(total, 30) / 10 + face_frequency(1, 1, 30) "
+                "+ double_frequency(30) + triple_frequency(30) "
+                "+ double_total_frequency(total, 30) "
+                "+ triple_total_frequency(total, 30) "
+                "+ transition_frequency(8, total, 30) "
+                "+ face_transition_frequency(1, 1, 2, 30) "
+                "+ streak_length(total) / 10 + outcome_streak_length(0) / 10)))"
+            ),
+            "parameters": {"beta": 0.1},
+        }
+        doubles = [{"total": 8, "dice": (1, 1, 6)}] * 10
+        distinct_faces = [{"total": 8, "dice": (1, 2, 5)}] * 10
+
+        self.assertTrue(validate_algorithm_definition(definition)["valid"])
+        double_prediction = predict_total(doubles, definition)
+        distinct_prediction = predict_total(distinct_faces, definition)
+
+        self.assertAlmostEqual(sum(double_prediction), 1.0)
+        self.assertNotEqual(double_prediction, distinct_prediction)
+
+        self.assertFalse(validate_algorithm_definition({
+            "family": "python_formula",
+            "expression": "1 / 0",
+        })["valid"])
+
+    def test_formula_that_fails_on_observed_history_is_rejected_during_walk_forward(self):
+        definition = {
+            "family": "python_formula",
+            "expression": (
+                "theoretical * ((historical_count - 1) / (historical_count - 1))"
+            ),
+        }
+        records = [
+            {"total": 9 if index == 31 else 8}
+            for index in range(40)
+        ]
+
+        self.assertTrue(validate_algorithm_definition(definition)["valid"])
+        metrics = evaluate_algorithm(records, definition, min_train=30)
+
+        self.assertEqual(metrics["status"], "invalid_formula")
+        self.assertIn("division by zero", metrics["reason"])
 
     def test_failure_drift_independent_and_multiple_testing_helpers(self):
         records = [{"round_no": index, "total": 8 if index < 40 else 11} for index in range(80)]

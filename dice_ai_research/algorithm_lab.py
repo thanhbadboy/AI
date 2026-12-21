@@ -1,6 +1,9 @@
+import ast
+import functools
 import hashlib
 import json
 import math
+import operator
 from collections import Counter
 from itertools import combinations, product
 
@@ -8,6 +11,56 @@ from itertools import combinations, product
 TOTALS = tuple(range(3, 19))
 THEORETICAL_COUNTS = Counter(sum(dice) for dice in product(range(1, 7), repeat=3))
 THEORETICAL = tuple(THEORETICAL_COUNTS[total] / 216 for total in TOTALS)
+_FORMULA_FEATURES = {
+    "total",
+    "theoretical",
+    "historical",
+    "recent",
+    "transition",
+    "historical_count",
+    "recent_count",
+    "transition_count",
+    "sample_size",
+    "last_total",
+    "run_length",
+    "last_dice_1",
+    "last_dice_2",
+    "last_dice_3",
+}
+_FORMULA_FUNCTIONS = {
+    "abs": abs,
+    "exp": math.exp,
+    "log": math.log,
+    "sqrt": math.sqrt,
+    "min": min,
+    "max": max,
+    "pow": pow,
+}
+_FORMULA_DATA_FUNCTIONS = {
+    "count_total",
+    "face_frequency",
+    "double_frequency",
+    "triple_frequency",
+    "double_total_frequency",
+    "triple_total_frequency",
+    "transition_frequency",
+    "face_transition_frequency",
+    "streak_length",
+    "outcome_streak_length",
+}
+_FORMULA_CONSTANTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
+_FORMULA_BINARY_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+}
+_FORMULA_UNARY_OPERATORS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
 
 
 def _validate_alpha(definition):
@@ -23,6 +76,354 @@ def _normalize(values):
     if not math.isfinite(total) or total <= 0:
         raise ValueError("algorithm produced an invalid probability distribution")
     return [value / total for value in values]
+
+
+@functools.lru_cache(maxsize=256)
+def _parse_formula(expression):
+    if not isinstance(expression, str) or not expression.strip() or len(expression) > 512:
+        raise ValueError("formula expression must be a non-empty string of at most 512 characters")
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except (RecursionError, SyntaxError, ValueError) as error:
+        raise ValueError("formula expression has invalid Python expression syntax") from error
+    nodes = list(ast.walk(tree))
+    if len(nodes) > 128:
+        raise ValueError("formula expression exceeds the 128-node limit")
+    allowed_nodes = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Call,
+        ast.Name,
+        ast.Load,
+        ast.Constant,
+        *tuple(_FORMULA_BINARY_OPERATORS),
+        *tuple(_FORMULA_UNARY_OPERATORS),
+    )
+    if any(not isinstance(node, allowed_nodes) for node in nodes):
+        raise ValueError("formula may contain only numeric expressions and approved math functions")
+    if any(
+        isinstance(node, ast.Call)
+        and (
+            not isinstance(node.func, ast.Name)
+            or node.func.id not in set(_FORMULA_FUNCTIONS) | _FORMULA_DATA_FUNCTIONS
+        )
+        for node in nodes
+    ):
+        raise ValueError("formula calls must use approved math or statistics functions")
+    return tree.body
+
+
+def _formula_parameters(definition):
+    parameters = definition.get("parameters", {})
+    if not isinstance(parameters, dict) or len(parameters) > 32:
+        raise ValueError("formula parameters must be an object with at most 32 entries")
+    reserved_names = (
+        _FORMULA_FEATURES
+        | set(_FORMULA_FUNCTIONS)
+        | _FORMULA_DATA_FUNCTIONS
+        | set(_FORMULA_CONSTANTS)
+    )
+    normalized = {}
+    for name, value in parameters.items():
+        if (
+            not isinstance(name, str)
+            or not name.isidentifier()
+            or name.startswith("_")
+            or name in reserved_names
+        ):
+            raise ValueError(f"invalid or reserved formula parameter name: {name!r}")
+        if isinstance(value, bool):
+            raise ValueError(f"formula parameter {name!r} must be a finite number")
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"formula parameter {name!r} must be a finite number") from error
+        if not math.isfinite(number) or abs(number) > 1_000_000:
+            raise ValueError(f"formula parameter {name!r} is outside the supported range")
+        normalized[name] = number
+    return normalized
+
+
+def _evaluate_formula_node(node, names, depth=0):
+    if depth > 24:
+        raise ValueError("formula expression exceeds the 24-level depth limit")
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            raise ValueError("formula constants must be numeric")
+        result = float(node.value)
+    elif isinstance(node, ast.Name):
+        if node.id not in names:
+            raise ValueError(f"unsupported formula variable: {node.id}")
+        return names[node.id]
+    elif isinstance(node, ast.UnaryOp):
+        operation = _FORMULA_UNARY_OPERATORS.get(type(node.op))
+        if operation is None:
+            raise ValueError("unsupported unary operator in formula")
+        result = operation(_evaluate_formula_node(node.operand, names, depth + 1))
+    elif isinstance(node, ast.BinOp):
+        operation = _FORMULA_BINARY_OPERATORS.get(type(node.op))
+        if operation is None:
+            raise ValueError("unsupported binary operator in formula")
+        left = _evaluate_formula_node(node.left, names, depth + 1)
+        right = _evaluate_formula_node(node.right, names, depth + 1)
+        if isinstance(node.op, ast.Pow) and abs(right) > 16:
+            raise ValueError("formula exponent must be between -16 and 16")
+        result = operation(left, right)
+    elif isinstance(node, ast.Call):
+        if (
+            not isinstance(node.func, ast.Name)
+            or node.func.id not in set(_FORMULA_FUNCTIONS) | _FORMULA_DATA_FUNCTIONS
+        ):
+            raise ValueError("formula calls must use approved math or statistics functions")
+        if node.keywords or len(node.args) > 8:
+            raise ValueError("formula functions accept up to 8 positional arguments")
+        function = names.get(node.func.id)
+        if not callable(function):
+            raise ValueError("formula function is unavailable")
+        arguments = [
+            _evaluate_formula_node(argument, names, depth + 1)
+            for argument in node.args
+        ]
+        if node.func.id == "exp" and (len(arguments) != 1 or abs(arguments[0]) > 50):
+            raise ValueError("exp accepts one argument with absolute value at most 50")
+        if node.func.id == "pow" and (len(arguments) != 2 or abs(arguments[1]) > 16):
+            raise ValueError("pow accepts two arguments and an exponent between -16 and 16")
+        result = function(*arguments)
+    else:
+        raise ValueError("unsupported formula expression")
+    if isinstance(result, bool) or not isinstance(result, (int, float)):
+        raise ValueError("formula must evaluate to a number")
+    result = float(result)
+    if not math.isfinite(result) or abs(result) > 1e100:
+        raise ValueError("formula result must be finite and within the supported range")
+    return result
+
+
+def _formula_probabilities(history, definition):
+    expression = _parse_formula(definition.get("expression"))
+    parameters = _formula_parameters(definition)
+    alpha = float(parameters.get("alpha", 1.0))
+    if not math.isfinite(alpha) or alpha <= 0 or alpha > 1_000_000:
+        raise ValueError("formula parameter alpha must be positive and at most 1000000")
+    window_value = float(parameters.get("window", 30))
+    if not window_value.is_integer() or not 1 <= window_value <= 10000:
+        raise ValueError("formula parameter window must be an integer from 1 to 10000")
+    window = int(window_value)
+
+    sample_size = len(history)
+    recent_history = history[-window:]
+    last_total = float(history[-1]["total"]) if history else 10.5
+    latest_run = 0
+    for row in reversed(history):
+        if row["total"] != last_total:
+            break
+        latest_run += 1
+    last_dice = history[-1].get("dice", (0, 0, 0)) if history else (0, 0, 0)
+    if not isinstance(last_dice, (list, tuple)) or len(last_dice) != 3:
+        last_dice = (0, 0, 0)
+
+    historical_counts = Counter(row["total"] for row in history)
+    recent_counts = Counter(row["total"] for row in recent_history)
+    transition_counts = Counter()
+    if history:
+        transition_counts.update(
+            current["total"]
+            for previous, current in zip(history, history[1:])
+            if previous["total"] == history[-1]["total"]
+        )
+    historical_denominator = sample_size + alpha
+    recent_denominator = len(recent_history) + alpha
+    transition_denominator = sum(transition_counts.values()) + alpha
+
+    def integer_argument(value, name, minimum, maximum):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"{name} must be an integer from {minimum} to {maximum}") from error
+        if not math.isfinite(number) or not number.is_integer() or not minimum <= number <= maximum:
+            raise ValueError(f"{name} must be an integer from {minimum} to {maximum}")
+        return int(number)
+
+    @functools.lru_cache(maxsize=32)
+    def records_in_window(window=30):
+        window = integer_argument(window, "window", 1, 10000)
+        return tuple(history[-window:])
+
+    @functools.lru_cache(maxsize=256)
+    def count_total(target_total, window=30):
+        target_total = integer_argument(target_total, "total", 3, 18)
+        return float(sum(
+            row["total"] == target_total
+            for row in records_in_window(window)
+        ))
+
+    @functools.lru_cache(maxsize=256)
+    def face_frequency(position, face, window=30):
+        position = integer_argument(position, "position", 1, 3) - 1
+        face = integer_argument(face, "face", 1, 6)
+        rows = records_in_window(window)
+        if not rows:
+            return 0.0
+        matches = sum(
+            isinstance(row.get("dice"), (list, tuple))
+            and len(row["dice"]) == 3
+            and row["dice"][position] == face
+            for row in rows
+        )
+        return matches / len(rows)
+
+    @functools.lru_cache(maxsize=32)
+    def double_frequency(window=30):
+        rows = records_in_window(window)
+        if not rows:
+            return 0.0
+        doubles = sum(
+            isinstance(row.get("dice"), (list, tuple))
+            and len(row["dice"]) == 3
+            and len(set(row["dice"])) == 2
+            for row in rows
+        )
+        return doubles / len(rows)
+
+    @functools.lru_cache(maxsize=32)
+    def triple_frequency(window=30):
+        rows = records_in_window(window)
+        if not rows:
+            return 0.0
+        triples = sum(
+            isinstance(row.get("dice"), (list, tuple))
+            and len(row["dice"]) == 3
+            and len(set(row["dice"])) == 1
+            for row in rows
+        )
+        return triples / len(rows)
+
+    @functools.lru_cache(maxsize=256)
+    def conditional_pattern_frequency(target_total, window, pattern):
+        target_total = integer_argument(target_total, "total", 3, 18)
+        matches = [
+            row for row in records_in_window(window)
+            if (
+                row["total"] == target_total
+                and isinstance(row.get("dice"), (list, tuple))
+                and len(row["dice"]) == 3
+            )
+        ]
+        if not matches:
+            return 0.0
+        if pattern == "double":
+            selected = sum(len(set(row["dice"])) == 2 for row in matches)
+        else:
+            selected = sum(len(set(row["dice"])) == 1 for row in matches)
+        return selected / len(matches)
+
+    @functools.lru_cache(maxsize=512)
+    def transition_frequency(previous_total, next_total, window=30):
+        previous_total = integer_argument(previous_total, "previous_total", 3, 18)
+        next_total = integer_argument(next_total, "next_total", 3, 18)
+        rows = records_in_window(window)
+        transitions = [
+            (previous["total"], current["total"])
+            for previous, current in zip(rows, rows[1:])
+            if previous["total"] == previous_total
+        ]
+        if not transitions:
+            return 0.0
+        return sum(current == next_total for _, current in transitions) / len(transitions)
+
+    @functools.lru_cache(maxsize=512)
+    def face_transition_frequency(position, previous_face, next_face, window=30):
+        position = integer_argument(position, "position", 1, 3) - 1
+        previous_face = integer_argument(previous_face, "previous_face", 1, 6)
+        next_face = integer_argument(next_face, "next_face", 1, 6)
+        rows = records_in_window(window)
+        transitions = [
+            (previous["dice"][position], current["dice"][position])
+            for previous, current in zip(rows, rows[1:])
+            if (
+                isinstance(previous.get("dice"), (list, tuple))
+                and len(previous["dice"]) == 3
+                and isinstance(current.get("dice"), (list, tuple))
+                and len(current["dice"]) == 3
+                and previous["dice"][position] == previous_face
+            )
+        ]
+        if not transitions:
+            return 0.0
+        return sum(current == next_face for _, current in transitions) / len(transitions)
+
+    @functools.lru_cache(maxsize=32)
+    def streak_length(target_total):
+        target_total = integer_argument(target_total, "total", 3, 18)
+        length = 0
+        for row in reversed(history):
+            if row["total"] != target_total:
+                break
+            length += 1
+        return float(length)
+
+    @functools.lru_cache(maxsize=2)
+    def outcome_streak_length(is_tai):
+        if is_tai not in {0.0, 1.0}:
+            raise ValueError("is_tai must be 0 or 1")
+        length = 0
+        for row in reversed(history):
+            if (row["total"] >= 11) != bool(is_tai):
+                break
+            length += 1
+        return float(length)
+
+    data_functions = {
+        "count_total": count_total,
+        "face_frequency": face_frequency,
+        "double_frequency": double_frequency,
+        "triple_frequency": triple_frequency,
+        "double_total_frequency": lambda target_total, window=30: (
+            conditional_pattern_frequency(target_total, window, "double")
+        ),
+        "triple_total_frequency": lambda target_total, window=30: (
+            conditional_pattern_frequency(target_total, window, "triple")
+        ),
+        "transition_frequency": transition_frequency,
+        "face_transition_frequency": face_transition_frequency,
+        "streak_length": streak_length,
+        "outcome_streak_length": outcome_streak_length,
+    }
+
+    scores = []
+    for index, total in enumerate(TOTALS):
+        names = {
+            **_FORMULA_FUNCTIONS,
+            **data_functions,
+            **_FORMULA_CONSTANTS,
+            **parameters,
+            "total": float(total),
+            "theoretical": THEORETICAL[index],
+            "historical": (
+                historical_counts[total] + alpha * THEORETICAL[index]
+            ) / historical_denominator,
+            "recent": (
+                recent_counts[total] + alpha * THEORETICAL[index]
+            ) / recent_denominator,
+            "transition": (
+                transition_counts[total] + alpha * THEORETICAL[index]
+            ) / transition_denominator,
+            "historical_count": float(historical_counts[total]),
+            "recent_count": float(recent_counts[total]),
+            "transition_count": float(transition_counts[total]),
+            "sample_size": float(sample_size),
+            "last_total": last_total,
+            "run_length": float(latest_run),
+            "last_dice_1": float(last_dice[0]),
+            "last_dice_2": float(last_dice[1]),
+            "last_dice_3": float(last_dice[2]),
+        }
+        score = _evaluate_formula_node(expression, names)
+        if score < 0:
+            raise ValueError("formula scores must be non-negative")
+        scores.append(score)
+    return _normalize(scores)
 
 
 def predict_total(history, definition):
@@ -172,6 +573,9 @@ def predict_total(history, definition):
             for index in range(len(TOTALS))
         ])
 
+    if family == "python_formula":
+        return _formula_probabilities(history, definition)
+
     raise ValueError(f"Unsupported algorithm family: {family!r}")
 
 
@@ -187,7 +591,7 @@ def validate_algorithm_definition(definition):
         if not math.isclose(sum(probabilities), 1.0, rel_tol=1e-9, abs_tol=1e-9):
             return {"valid": False, "reason": "probabilities do not sum to one"}
         return {"valid": True, "reason": "valid declarative algorithm"}
-    except (KeyError, TypeError, ValueError, OverflowError) as error:
+    except (ArithmeticError, KeyError, RecursionError, TypeError, ValueError) as error:
         return {"valid": False, "reason": str(error)}
 
 
@@ -203,7 +607,7 @@ def classify_algorithm_candidate(candidate, existing_definitions=()):
     if candidate.get("parents"):
         return "VARIANT"
     family = candidate["definition"].get("family")
-    if family in {"window_empirical", "decay_transition"}:
+    if family in {"window_empirical", "decay_transition", "python_formula"}:
         return "NOVEL"
     return "VARIANT"
 
@@ -478,6 +882,15 @@ def _wilson_interval(successes, samples):
     return [round(max(0.0, center - margin), 6), round(min(1.0, center + margin), 6)]
 
 
+def _top_prediction_accuracy(probabilities, actual_index):
+    maximum = max(probabilities)
+    best_indices = [
+        index for index, probability in enumerate(probabilities)
+        if math.isclose(probability, maximum, rel_tol=0.0, abs_tol=1e-15)
+    ]
+    return 1.0 / len(best_indices) if actual_index in best_indices else 0.0
+
+
 def evaluate_algorithm(records, definition, min_train=30):
     if len(records) <= min_train:
         return {
@@ -490,7 +903,17 @@ def evaluate_algorithm(records, definition, min_train=30):
     log_losses = []
     brier_scores = []
     for index in range(min_train, len(records)):
-        probabilities = predict_total(records[:index], definition)
+        try:
+            probabilities = predict_total(records[:index], definition)
+        except (ArithmeticError, KeyError, RecursionError, TypeError, ValueError) as error:
+            if definition.get("family") != "python_formula":
+                raise
+            return {
+                "status": "invalid_formula",
+                "samples": 0,
+                "reason": str(error),
+                "validation": "chronological_walk_forward",
+            }
         actual_index = records[index]["total"] - TOTALS[0]
         actual_probability = max(probabilities[actual_index], 1e-15)
         log_losses.append(-math.log(actual_probability))
@@ -501,7 +924,7 @@ def evaluate_algorithm(records, definition, min_train=30):
             )
             / len(TOTALS)
         )
-        correct += int(max(range(len(TOTALS)), key=probabilities.__getitem__) == actual_index)
+        correct += _top_prediction_accuracy(probabilities, actual_index)
 
     samples = len(log_losses)
     window_size = max(5, min(30, samples // 3))
@@ -529,17 +952,35 @@ def evaluate_algorithm(records, definition, min_train=30):
         "stability_std": stability_std,
         "window_log_losses": window_losses,
         "probability_calibration": round(brier_mean, 6),
+        "log_loss_samples": log_losses,
         "validation": "chronological_walk_forward",
     }
 
 
+def paired_log_loss_p_value(candidate_losses, baseline_losses):
+    if len(candidate_losses) != len(baseline_losses) or len(candidate_losses) < 2:
+        return None
+    differences = [
+        float(candidate) - float(baseline)
+        for candidate, baseline in zip(candidate_losses, baseline_losses)
+    ]
+    if not all(math.isfinite(value) for value in differences):
+        return None
+    mean_difference = sum(differences) / len(differences)
+    variance = sum((value - mean_difference) ** 2 for value in differences) / (len(differences) - 1)
+    if variance == 0:
+        return 0.0 if mean_difference < 0 else 1.0
+    z_score = mean_difference / math.sqrt(variance / len(differences))
+    return min(1.0, max(0.0, 0.5 * math.erfc(-z_score / math.sqrt(2))))
+
+
 def benjamini_hochberg(p_values, alpha=0.05):
     if not p_values:
-        return {"alpha": alpha, "adjusted": [], "significant": []}
-    indexed = sorted(
-        enumerate(float(value) for value in p_values),
-        key=lambda item: item[1],
-    )
+        return {"alpha": alpha, "p_values": [], "adjusted": [], "significant": []}
+    values = [float(value) for value in p_values]
+    if any(not math.isfinite(value) or not 0 <= value <= 1 for value in values):
+        raise ValueError("p-values must be finite values in [0, 1]")
+    indexed = sorted(enumerate(values), key=lambda item: item[1])
     adjusted = [0.0] * len(p_values)
     running = 1.0
     significant = set()
@@ -552,6 +993,7 @@ def benjamini_hochberg(p_values, alpha=0.05):
             significant.add(original_index)
     return {
         "alpha": alpha,
+        "p_values": values,
         "adjusted": adjusted,
         "significant": sorted(significant),
     }
@@ -579,7 +1021,7 @@ def evaluate_holdout(records, holdout_start, definition):
             )
             / len(TOTALS)
         )
-        correct += int(max(range(len(TOTALS)), key=probabilities.__getitem__) == actual_index)
+        correct += _top_prediction_accuracy(probabilities, actual_index)
     if not log_losses:
         return {"status": "insufficient_data", "samples": 0}
     mean_loss = sum(log_losses) / len(log_losses)
@@ -592,6 +1034,7 @@ def evaluate_holdout(records, holdout_start, definition):
         "log_loss": round(mean_loss, 6),
         "brier_score": round(sum(brier_scores) / len(brier_scores), 6),
         "stability_std": round(math.sqrt(variance), 6),
+        "log_loss_samples": log_losses,
         "validation": "chronological_holdout",
         "holdout_start": holdout_start,
     }
@@ -779,19 +1222,36 @@ def confidence_assessment(metrics, baselines=None, replication_verified=False):
     }
 
 
-def skeptical_review(metrics, baselines, candidate_count=1, multiple_testing=None):
+def skeptical_review(
+    metrics,
+    baselines,
+    candidate_count=1,
+    multiple_testing=None,
+    candidate_index=None,
+    independent_replication_verified=False,
+):
     multiple_testing = multiple_testing or {"method": "none"}
     comparison = verify_against_baselines(metrics, baselines)
     adjusted_candidates = max(1, int(candidate_count))
-    replication_required = adjusted_candidates > 1
-    can_claim = (
-        comparison["verified"]
-        and metrics.get("status") == "ok"
-        and not replication_required
+    adjusted_p_value = None
+    if (
+        multiple_testing.get("method") == "benjamini_hochberg"
+        and candidate_index is not None
+        and 0 <= candidate_index < len(multiple_testing.get("adjusted", []))
+    ):
+        adjusted_p_value = multiple_testing["adjusted"][candidate_index]
+    passed_initial_review = (
+        comparison["status"] == "PROMISING"
+        and adjusted_p_value is not None
+        and adjusted_p_value <= multiple_testing.get("alpha", 0.05)
     )
+    can_claim = passed_initial_review and bool(independent_replication_verified)
+    replication_required = not bool(independent_replication_verified)
     return {
-        "status": "CLAIM_REJECTED",
-        "can_claim_discovery": False,
+        "status": "PASSED_INITIAL_REVIEW" if passed_initial_review else "CLAIM_REJECTED",
+        "passed_initial_review": passed_initial_review,
+        "can_claim_discovery": can_claim,
+        "adjusted_p_value": adjusted_p_value,
         "claims": [
             "Random performance improvement",
             "Data leakage",
@@ -799,11 +1259,13 @@ def skeptical_review(metrics, baselines, candidate_count=1, multiple_testing=Non
         ],
         "candidate_count": adjusted_candidates,
         "multiple_testing": multiple_testing,
-        "independent_replication_required": True,
+        "independent_replication_required": replication_required,
         "result": (
-            "No discovery claim: independent holdout replication is mandatory."
-            if can_claim is False
-            else "Candidate passed initial skepticism."
+            "Candidate passed initial skeptical review; independent replication is still required."
+            if passed_initial_review and not can_claim
+            else "Candidate passed skeptical review and independent replication."
+            if can_claim
+            else "Candidate did not pass initial skeptical review."
         ),
     }
 

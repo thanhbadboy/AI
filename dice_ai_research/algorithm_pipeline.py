@@ -5,8 +5,8 @@ from algorithm_lab import (
     dataset_fingerprint,
     detect_distribution_drift,
     evaluate_algorithm,
-    generate_candidates,
     independent_verification,
+    paired_log_loss_p_value,
     predict_total,
     skeptical_review,
     validate_algorithm_definition,
@@ -19,33 +19,54 @@ def run_algorithm_experiments(
     research_store,
     max_experiments=20,
     min_train=30,
-    gemini_proposals=(),
+    model_proposals=(),
+    predictions_reconciled=False,
 ):
-    research_store.reconcile_predictions(records)
+    if not predictions_reconciled:
+        research_store.reconcile_predictions(records)
     fingerprint = dataset_fingerprint(records)
-    parents = research_store.list_algorithms(limit=100, status="PROMISING")
-    candidates = generate_candidates(parents, max_experiments)
+    max_candidates = min(100, max(3, int(max_experiments)))
+    candidates = [
+        {
+            "name": "uniform_total",
+            "definition": {"family": "uniform"},
+            "parents": [],
+            "discovery_type": "BASELINE",
+        },
+        {
+            "name": "theoretical_dice_total",
+            "definition": {"family": "theoretical"},
+            "parents": [],
+            "discovery_type": "BASELINE",
+        },
+    ]
     eliminated_ids = {
         algorithm["id"]
         for algorithm in research_store.list_algorithms(limit=1000)
         if algorithm["status"] == "ELIMINATED"
     }
 
-    for proposal_index, proposal in enumerate(gemini_proposals or []):
+    for proposal_index, proposal in enumerate(model_proposals or []):
         if not isinstance(proposal, dict):
             continue
         if len(candidates) >= max_candidates:
             break
-        name = str(proposal.get("name", f"gemini_novel_{proposal_index + 1}")).strip()
+        name = str(proposal.get("name", f"model_novel_{proposal_index + 1}")).strip()
         definition = proposal.get("definition")
         hypothesis = str(proposal.get("hypothesis", "")).strip()
-        if not name or not isinstance(definition, dict):
+        basis = str(proposal.get("basis", "")).strip()
+        if (
+            not name
+            or not isinstance(definition, dict)
+            or definition.get("family") != "python_formula"
+        ):
             continue
         candidates.append({
             "name": name,
             "definition": definition,
             "parents": [],
             "hypothesis": hypothesis,
+            "basis": basis,
             "discovery_type": "AI_PROPOSED_NOVEL",
         })
     evaluated = []
@@ -70,12 +91,7 @@ def run_algorithm_experiments(
                 "discovery_type": "INVALID",
             })
             continue
-        parent_generations = [
-            parent["generation"]
-            for parent in parents
-            if parent["id"] in candidate["parents"]
-        ]
-        generation = max(parent_generations, default=0) + 1
+        generation = 1
         algorithm_id = research_store.register_algorithm(
             candidate["name"],
             candidate["definition"],
@@ -84,12 +100,15 @@ def run_algorithm_experiments(
         )
         if algorithm_id in eliminated_ids:
             continue
-        queue_item = research_store.enqueue_experiment(
-            candidate["definition"],
-            priority=max(0.0, 1.0 / max(1, len(candidate["parents"]) + 1)),
-            algorithm_id=algorithm_id,
-        )
         previous_experiment = research_store.get_experiment(algorithm_id, fingerprint)
+        if previous_experiment is None:
+            queue_item = research_store.enqueue_experiment(
+                candidate["definition"],
+                priority=max(0.0, 1.0 / max(1, len(candidate["parents"]) + 1)),
+                algorithm_id=algorithm_id,
+            )
+        else:
+            queue_item = {"status": "REUSED", "duplicate": True}
         if previous_experiment:
             metrics = previous_experiment["metrics"]["metrics"]
         else:
@@ -98,6 +117,19 @@ def run_algorithm_experiments(
                 candidate["definition"],
                 min_train=min_train,
             )
+            if (
+                candidate["definition"]["family"] == "python_formula"
+                and metrics.get("status") == "ok"
+            ):
+                try:
+                    predict_total(records, candidate["definition"])
+                except (ArithmeticError, KeyError, RecursionError, TypeError, ValueError) as error:
+                    metrics = {
+                        "status": "invalid_formula",
+                        "samples": 0,
+                        "reason": str(error),
+                        "validation": "full_history_preflight",
+                    }
         evaluated.append(
             {
                 **candidate,
@@ -121,6 +153,30 @@ def run_algorithm_experiments(
     }
     if "theoretical_dice_total" not in baselines or "uniform_total" not in baselines:
         raise RuntimeError("Theoretical and uniform baselines must both be generated")
+    theoretical_losses = baselines["theoretical_dice_total"].get("log_loss_samples")
+    hypothesis_candidates = []
+    for candidate in evaluated:
+        candidate_losses = candidate["metrics"].get("log_loss_samples")
+        if (
+            candidate.get("id") is not None
+            and candidate["metrics"].get("status") == "ok"
+            and candidate["definition"]["family"] not in {"theoretical", "uniform"}
+            and theoretical_losses is not None
+            and candidate_losses is not None
+        ):
+            p_value = paired_log_loss_p_value(candidate_losses, theoretical_losses)
+            candidate["p_value_vs_theoretical"] = p_value
+            if p_value is not None:
+                hypothesis_candidates.append(candidate)
+
+    multiple_testing = benjamini_hochberg([
+        candidate["p_value_vs_theoretical"]
+        for candidate in hypothesis_candidates
+    ])
+    multiple_testing_indices = {
+        candidate["id"]: index
+        for index, candidate in enumerate(hypothesis_candidates)
+    }
 
     for candidate in evaluated:
         if candidate.get("id") is None:
@@ -142,26 +198,15 @@ def run_algorithm_experiments(
             research_store.save_experiment(
                 candidate["id"],
                 fingerprint,
-                {"metrics": candidate["metrics"], "comparison": comparison},
+                {
+                    "metrics": candidate["metrics"],
+                    "comparison": comparison,
+                    "hypothesis": candidate.get("hypothesis"),
+                    "basis": candidate.get("basis"),
+                },
                 algorithm_status,
             )
 
-    eligible = [
-        candidate
-        for candidate in evaluated
-        if candidate["metrics"].get("status") == "ok"
-        and candidate["definition"]["family"] not in {"theoretical", "uniform"}
-    ]
-    best = min(eligible, key=lambda item: item["metrics"]["log_loss"]) if eligible else None
-    verification = (
-        best["comparison"]
-        if best
-        else {
-            "status": "INSUFFICIENT_EVIDENCE",
-            "verified": False,
-            "reason": "No candidate had enough data for evaluation.",
-        }
-    )
     online_verification = []
     online_min_samples = 20
     baseline_candidates = {
@@ -170,7 +215,6 @@ def run_algorithm_experiments(
         if candidate["definition"]["family"] in {"theoretical", "uniform"}
         and candidate.get("id") is not None
     }
-    newly_eliminated_ids = set()
     for candidate in evaluated:
         if candidate.get("id") is None or candidate["id"] in eliminated_ids:
             continue
@@ -195,7 +239,6 @@ def run_algorithm_experiments(
                 online_status = "ONLINE_PROMISING"
             else:
                 online_status = "ELIMINATED"
-                newly_eliminated_ids.add(candidate["id"])
                 eliminated_ids.add(candidate["id"])
                 research_store.update_algorithm_status(candidate["id"], "ELIMINATED")
             online_verification.append({
@@ -205,6 +248,24 @@ def run_algorithm_experiments(
                 "samples": online_metrics["samples"],
                 "online_metrics": online_metrics,
             })
+
+    eligible = [
+        candidate
+        for candidate in evaluated
+        if candidate.get("id") not in eliminated_ids
+        and candidate["metrics"].get("status") == "ok"
+        and candidate["definition"]["family"] not in {"theoretical", "uniform"}
+    ]
+    best = min(eligible, key=lambda item: item["metrics"]["log_loss"]) if eligible else None
+    verification = (
+        best["comparison"]
+        if best
+        else {
+            "status": "INSUFFICIENT_EVIDENCE",
+            "verified": False,
+            "reason": "No non-eliminated candidate had enough data for evaluation.",
+        }
+    )
 
     predicted_round = records[-1].get("round_no") if records else None
     predicted_session = records[-1].get("session") if records else None
@@ -217,7 +278,7 @@ def run_algorithm_experiments(
         next_round = None
 
     prediction_entries = []
-    for candidate in evaluated:
+    for candidate in (evaluated if next_round is not None else ()):
         if (
             candidate.get("id") is None
             or candidate["id"] in eliminated_ids
@@ -261,12 +322,9 @@ def run_algorithm_experiments(
         skeptical = skeptical_review(
             best["metrics"],
             baselines,
-            candidate_count=len(evaluated),
-            multiple_testing=benjamini_hochberg(
-                [0.05 if item["comparison"].get("status") == "PROMISING" else 0.5
-                 for item in evaluated
-                 if item["metrics"].get("status") == "ok"]
-            ),
+            candidate_count=len(hypothesis_candidates),
+            multiple_testing=multiple_testing,
+            candidate_index=multiple_testing_indices.get(best["id"]),
         )
     drift = detect_distribution_drift(records)
     queue_status = research_store.list_experiment_queue(limit=max_experiments)
@@ -282,6 +340,7 @@ def run_algorithm_experiments(
         "data_drift": drift,
         "confidence_assessment": confidence,
         "skeptical_review": skeptical,
+        "multiple_testing": multiple_testing,
         "experiment_queue": queue_status,
         "best_candidate": (
             {
