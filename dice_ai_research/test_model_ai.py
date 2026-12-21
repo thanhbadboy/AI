@@ -18,6 +18,23 @@ class ModelAiTests(unittest.TestCase):
         self.config_patcher.start()
         self.addCleanup(self.config_patcher.stop)
 
+    def test_analysis_parser_accepts_json_with_preamble_or_python_dict_literals(self):
+        parsed_json = model_ai._parse_analysis_object(
+            'Kết quả nghiên cứu:\n{"summary":"ok","findings":[]}'
+        )
+        parsed_literal = model_ai._parse_analysis_object(
+            "Kết quả nghiên cứu:\n{'summary': 'ok', 'findings': []}"
+        )
+
+        self.assertEqual(parsed_json, {"summary": "ok", "findings": []})
+        self.assertEqual(parsed_literal, {"summary": "ok", "findings": []})
+
+    def test_analysis_parser_does_not_evaluate_python_code(self):
+        with self.assertRaises((ValueError, json.JSONDecodeError)):
+            model_ai._parse_analysis_object(
+                "{'summary': __import__('os').system('false')}"
+            )
+
     @patch("model_ai.requests.post")
     def test_messages_request_uses_configured_anthropic_compatible_api(self, post):
         response = Mock()

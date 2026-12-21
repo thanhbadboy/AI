@@ -1,3 +1,4 @@
+import ast
 import json
 import logging
 from pathlib import Path
@@ -88,10 +89,49 @@ def _parse_analysis_object(text):
             cleaned = cleaned.rstrip()[:-3].strip()
         if cleaned[:4].lower() == "json":
             cleaned = cleaned[4:].lstrip()
-    payload = json.loads(cleaned)
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError as json_error:
+        start = cleaned.find("{")
+        if start < 0:
+            raise
+        object_text = _first_balanced_object(cleaned, start)
+        try:
+            payload = json.loads(object_text)
+        except json.JSONDecodeError:
+            try:
+                payload = ast.literal_eval(object_text)
+                json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            except (SyntaxError, TypeError, ValueError, RecursionError) as error:
+                raise json_error from error
     if not isinstance(payload, dict):
         raise ValueError("model analysis must be a JSON object")
     return payload
+
+
+def _first_balanced_object(text, start):
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(start, len(text)):
+        character = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = None
+            continue
+        if character in {"'", '"'}:
+            quote = character
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1]
+    raise ValueError("model response contains an incomplete JSON object")
 
 
 def _validated_proposals(proposals):
