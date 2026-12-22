@@ -147,16 +147,18 @@ class ModelAiTests(unittest.TestCase):
         generate.assert_not_called()
 
     @patch("model_ai.requests.post")
-    def test_provider_error_does_not_expose_secret(self, post):
+    def test_provider_error_includes_response_body_without_exposing_secret(self, post):
         response = Mock()
         response.ok = False
-        response.status_code = 401
+        response.status_code = 402
+        response.text = '{"error":{"message":"insufficient credits"}}'
         post.return_value = response
 
         with self.assertRaises(model_ai.ModelProviderError) as raised:
             model_ai._generate_text("prompt")
 
-        self.assertIn("HTTP 401", str(raised.exception))
+        self.assertIn("HTTP 402", str(raised.exception))
+        self.assertIn("insufficient credits", str(raised.exception))
         self.assertNotIn("test-secret", str(raised.exception))
 
 

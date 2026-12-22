@@ -57,9 +57,11 @@ def _generate_text(prompt, max_tokens=2000):
         ) from error
 
     if not response.ok:
-        raise ModelProviderError(
-            f"Model provider returned HTTP {response.status_code}"
-        )
+        detail = response.text.strip()
+        message = f"Model provider returned HTTP {response.status_code}"
+        if detail:
+            message = f"{message}: {detail}"
+        raise ModelProviderError(message)
     try:
         payload = response.json()
     except ValueError as error:
